@@ -200,6 +200,7 @@ int session_run(int control, Config *config, const char *test_endpoint, bool pri
             if (stream->ready && ready_at < 0) ready_at = now_ms()-started;
             if (received == 1) {
                 double transcript_at = now_ms();
+                if (config->fillers) remove_fillers(text);
                 format_transcript(text, config->punctuation);
                 if (!transcript_blank(text)) {
                     if (print_only) puts(text);

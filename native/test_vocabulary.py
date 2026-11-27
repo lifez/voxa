@@ -41,6 +41,9 @@ class VocabularyTests(unittest.TestCase):
         original = parse_qs(url.query)
         self.assertNotIn("keyterms", original)
         self.assertEqual(original["model_id"], ["scribe_v2_realtime"])
+        self.assertEqual(original["no_verbatim"], ["true"])
+        verbatim = parse_qs(urlsplit(self.request({"removeFillers": False}).stdout.strip()).query)
+        self.assertNotIn("no_verbatim", verbatim)
         words = ["สวัสดี", "Jitta Wealth", "C++", "A&B=é?", "😀" * 20]
         result = self.request({"keyterms": words})
         self.assertEqual(result.returncode, 0)

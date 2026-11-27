@@ -78,6 +78,7 @@ Use `voxa settings` or edit `${XDG_CONFIG_HOME:-~/.config}/voxa/config.json` ([e
 | `audioDevice` | `"default"` | PipeWire source name/ID from `wpctl status`; macOS supports only `default` |
 | `keyterms` | `[]` | Custom vocabulary hints for Scribe v2 Realtime: up to 50 words/phrases, at most 20 Unicode characters each |
 | `stopPunctuation` | `false` | Remove a final `.` or `。`; `true` keeps it |
+| `removeFillers` | `true` | Remove filler words: sends `no_verbatim=true` to Scribe, then drops standalone hesitations Voxa recognizes (`อ่า`, `อ้า`, `เอ่อ`, `อืม`, `อื้ม`, `อึม`, `อึ้ม`, `เอิ่ม`, `um`, `uh`, `uhm`, `erm`, `hm`, including stretched forms like `อ่าาา`, `ummm`). It only matches whole space-separated words, so `อ่าน` and `เอ่อล้น` stay. Words that carry meaning (`เออ`, `อ๋อ`, `อ่ะ`, `ah`) are kept. Toggle with **7) Filler words** in `voxa settings` |
 | `debug` | `false` | Accepted for compatibility; C never logs transcript text |
 | `pasteCommand` | `"wtype"` | Legacy compatibility field; must remain `wtype`. Linux now uses native virtual-keyboard typing; macOS uses its paste helper |
 

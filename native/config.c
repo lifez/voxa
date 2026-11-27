@@ -91,7 +91,7 @@ int config_read(Config *c) {
             return -1;
         }
     } else if (errno != ENOENT) return -1;
-    c->json = json_tokener_parse("{\"language\":\"th\",\"secondaryLanguages\":[\"en\"],\"audioDevice\":\"default\",\"keyterms\":[],\"debug\":false,\"pasteCommand\":\"wtype\",\"stopPunctuation\":false}");
+    c->json = json_tokener_parse("{\"language\":\"th\",\"secondaryLanguages\":[\"en\"],\"audioDevice\":\"default\",\"keyterms\":[],\"debug\":false,\"pasteCommand\":\"wtype\",\"stopPunctuation\":false,\"removeFillers\":true}");
     if (!c->json) { if (user) json_object_put(user); return -1; }
     if (user) {
         json_object_object_foreach(user, name, value) {
@@ -121,10 +121,12 @@ int config_read(Config *c) {
     if (!string_ok(v) || !*json_object_get_string(v)) goto invalid;
     c->device = json_object_get_string(v);
     if (!json_object_is_type(json_object_object_get(c->json, "debug"), json_type_boolean) ||
-        !json_object_is_type(json_object_object_get(c->json, "stopPunctuation"), json_type_boolean)) goto invalid;
+        !json_object_is_type(json_object_object_get(c->json, "stopPunctuation"), json_type_boolean) ||
+        !json_object_is_type(json_object_object_get(c->json, "removeFillers"), json_type_boolean)) goto invalid;
     v = json_object_object_get(c->json, "pasteCommand");
     if (!string_ok(v) || strcmp(json_object_get_string(v), "wtype")) goto invalid;
     c->punctuation = json_object_get_boolean(json_object_object_get(c->json, "stopPunctuation"));
+    c->fillers = json_object_get_boolean(json_object_object_get(c->json, "removeFillers"));
     return 0;
 invalid:
     config_free(c);
@@ -155,6 +157,7 @@ char *scribe_url(CURL *curl, Config *c) {
         for (size_t j = 0; j < json_object_array_length(array); j++)
             if (query_add(curl, &url, params[i], json_object_get_string(json_object_array_get_idx(array, j)))) goto fail;
     }
+    if (c->fillers && query_add(curl, &url, "no_verbatim", "true")) goto fail;
     return url;
 fail:
     free(url); return NULL;
@@ -233,4 +236,72 @@ void format_transcript(char *text, bool punctuation) {
     }
     size_t remove = n && text[n-1] == '.' ? 1 : n >= 3 && !memcmp(text+n-3, "。", 3) ? 3 : 0;
     if (remove) memmove(text+n-remove, text+n, end-n+1);
+}
+// Hesitation sounds only; words with meaning (เออ, อ๋อ, อ่ะ, ah) are kept.
+static const char *const fillers[] = {
+    "อ่า", "อ้า", "เอ่อ", "อืม", "อื้ม", "อึม", "อึ้ม", "เอิ่ม",
+    "um", "uh", "uhm", "erm", "hm"
+};
+static size_t utf8_width(const char *s) {
+    unsigned char c = (unsigned char)*s;
+    return c < 0x80 ? 1 : c >= 0xf0 ? 4 : c >= 0xe0 ? 3 : 2;
+}
+static bool same_char(const char *a, const char *b, size_t n) {
+    for (size_t i = 0; i < n; i++)
+        if (tolower((unsigned char)a[i]) != tolower((unsigned char)b[i])) return false;
+    return true;
+}
+// Each filler character may be stretched: อ่าาา, เอ่ออ, ummm.
+static bool filler_word(const char *word, size_t n) {
+    for (size_t f = 0; f < sizeof(fillers)/sizeof(fillers[0]); f++) {
+        const char *p = fillers[f];
+        size_t i = 0;
+        while (*p && i < n) {
+            size_t w = utf8_width(p);
+            if (i+w > n || !same_char(word+i, p, w)) break;
+            while (i+w <= n && same_char(word+i, p, w)) i += w;
+            p += w;
+        }
+        if (!*p && i == n) return true;
+    }
+    return false;
+}
+static size_t trailing_punctuation(const char *word, size_t n) {
+    size_t k = n;
+    while (k) {
+        if (strchr(",.?!;:", word[k-1])) k--;
+        else if (k >= 3 && (!memcmp(word+k-3, "。", 3) || !memcmp(word+k-3, "、", 3) || !memcmp(word+k-3, "…", 3))) k -= 3;
+        else break;
+    }
+    return n-k;
+}
+void remove_fillers(char *text) {
+    size_t length = strlen(text), o = 0;
+    char *out = malloc(length+1);
+    if (!out) return;
+    bool removed = false;
+    for (size_t i = 0; i < length;) {
+        size_t start = i;
+        while (i < length && whitespace(text+i)) i += whitespace(text+i);
+        size_t word = i;
+        while (i < length && !whitespace(text+i)) i += utf8_width(text+i);
+        size_t n = i-word, lead = 0;
+        while (lead < n && strchr(",(\"'", text[word+lead])) lead++;
+        size_t punct = trailing_punctuation(text+word+lead, n-lead), core = n-lead-punct;
+        if (!core || !filler_word(text+word+lead, core)) {
+            memcpy(out+o, text+start, i-start); o += i-start;
+            continue;
+        }
+        removed = true;
+        // Keep a sentence ending (uh. / um?) but drop the comma that set the filler off.
+        const char *p = text+word+n-punct;
+        bool ending = (punct == 1 && strchr(".?!", *p)) || (punct == 3 && !memcmp(p, "。", 3)) || memchr(p, '?', punct) || memchr(p, '!', punct);
+        if (ending) {
+            while (o && (isspace((unsigned char)out[o-1]) || out[o-1] == ',')) o--;
+            memcpy(out+o, p, punct); o += punct;
+        }
+    }
+    out[o] = 0;
+    if (removed) { trim_whitespace(out); strcpy(text, out); }
+    free(out);
 }

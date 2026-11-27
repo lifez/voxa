@@ -188,6 +188,10 @@ static int edit_config(int section) {
         if (*input && strcmp(input, "default")) goto out;
 #endif
         if (*input) json_object_object_add(c.json, "audioDevice", json_object_new_string(input));
+    } else if (section == 7) {
+        if (ask("Remove filler words like อ่า, เอ่อ, um? (yes/no)", c.fillers ? "yes" : "no", false, input, sizeof(input))) goto out;
+        if (*input && strcmp(input, "yes") && strcmp(input, "no")) goto out;
+        if (*input) json_object_object_add(c.json, "removeFillers", json_object_new_boolean(!strcmp(input, "yes")));
     } else {
         if (ask("Keep final full stop? (yes/no)", c.punctuation ? "yes" : "no", false, input, sizeof(input))) goto out;
         if (*input && strcmp(input, "yes") && strcmp(input, "no")) goto out;
@@ -314,13 +318,13 @@ static int settings(bool setup) {
         return doctor();
     }
     while (!quitting) {
-        puts("\n1) API key  2) Language  3) Microphone  4) Final punctuation  5) Shortcuts  6) Custom vocabulary  0) Done");
+        puts("\n1) API key  2) Language  3) Microphone  4) Final punctuation  5) Shortcuts  6) Custom vocabulary  7) Filler words  0) Done");
         char input[32];
         if (ask("Choose", "0", false, input, sizeof(input))) return 1;
         if (!*input || !strcmp(input, "0")) return 0;
         int result = -1;
         if (!strcmp(input, "1")) result = edit_key();
-        else if (!strcmp(input, "2") || !strcmp(input, "3") || !strcmp(input, "4")) result = edit_config(atoi(input));
+        else if (!strcmp(input, "2") || !strcmp(input, "3") || !strcmp(input, "4") || !strcmp(input, "7")) result = edit_config(atoi(input));
         else if (!strcmp(input, "6")) result = edit_vocabulary();
         else if (!strcmp(input, "5")) {
 #ifdef __APPLE__

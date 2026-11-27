@@ -121,6 +121,7 @@ class Fixture:
                     "ELEVENLABS_API_KEY": "test-key-1,test-key-2", "PATH": f"{bin_dir}:{os.environ['PATH']}"}
         self.env.pop("HYPRLAND_INSTANCE_SIGNATURE", None)
         self.env.update(extra_env or {})
+        self.text = text
         self.chunks, self.keys, self.errors, self.requests = [], [], [], []
         self.clients = set()
         fixture = self
@@ -159,7 +160,7 @@ class Fixture:
                         event = json.loads(raw)
                         fixture.chunks.append(event)
                         if event["commit"] and not no_response:
-                            response = json.dumps({"message_type": "committed_transcript", "text": text}, ensure_ascii=False).encode()
+                            response = json.dumps({"message_type": "committed_transcript", "text": fixture.text}, ensure_ascii=False).encode()
                             send_frame(sock, response[:10], final=False)
                             send_frame(sock, b"test", opcode=9)
                             send_frame(sock, response[10:], opcode=0)
@@ -307,6 +308,31 @@ class NativeTests(unittest.TestCase):
         self.assertEqual(f.states(), ["recording", "committing", "hide"])
         self.assertFalse((f.dir / "text").exists())
         self.assertFalse((f.dir / "clipboard").exists())
+
+    def test_filler_words_removed(self):
+        cases = {
+            "อ่า ผมว่า เอ่อ ไปกินข้าวกันดีกว่า": "ผมว่า ไปกินข้าวกันดีกว่า",
+            "อ่าาา, เราต้องอ่านเอกสาร อืมมม ก่อน": "เราต้องอ่านเอกสาร ก่อน",
+            "Um, so we should, uh, ship it, ummm.": "so we should, ship it.",
+            "Is it ready, uh?": "Is it ready?",
+            "เอ่อ": "",
+            "อ่านหนังสือ เอ่อล้น Uhura humid": "อ่านหนังสือ เอ่อล้น Uhura humid",
+        }
+        f = Fixture(self)
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                f.text = text
+                (f.dir / "text").unlink(missing_ok=True)
+                f.dictation()
+                if expected:
+                    self.assertEqual((f.dir / "text").read_text(), expected)
+                else:
+                    until(lambda: f.states()[-1:] == ["hide"])
+                    self.assertFalse((f.dir / "text").exists())
+        (f.config / "config.json").write_text('{"removeFillers":false}')
+        f.text = "อ่า ผมว่า"
+        f.dictation()
+        self.assertEqual((f.dir / "text").read_text(), "อ่า ผมว่า")
 
     def test_config_reload(self):
         f = Fixture(self, config={"stopPunctuation": True}, text="Hello。")

@@ -47,6 +47,7 @@ typedef struct {
     json_object *json;
     const char *device;
     bool punctuation;
+    bool fillers;
     char key[4096];
 } Config;
 int config_load(Config *c, unsigned key_index);
@@ -56,6 +57,7 @@ const char *keyterms_error(json_object *terms);
 void trim_whitespace(char *text);
 char *scribe_url(CURL *curl, Config *c);
 void format_transcript(char *text, bool punctuation);
+void remove_fillers(char *text);
 bool transcript_blank(const char *text);
 // Worker exit codes: 0=inserted, 1=failed, 2=empty/cancelled (successful, no insertion).
 int session_run(int control, Config *config, const char *test_endpoint, bool print_only);

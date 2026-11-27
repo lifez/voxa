@@ -5,5 +5,6 @@
   "keyterms": ["GraphQL", "SchemaLink", "Apollo", "Sequelize", "Drizzle", "ClickHouse", "Cloud Run", "GKE", "Pub/Sub", "Redis", "Valkey", "Kubernetes", "Helm", "Terraform", "Vitest", "DataLoader", "resolver", "migration", "monorepo", "N+1"],
   "pasteCommand": "wtype",
   "debug": false,
-  "stopPunctuation": false
+  "stopPunctuation": false,
+  "removeFillers": true
 }
