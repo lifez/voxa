@@ -43,8 +43,10 @@ int nonblock(int fd);
 void child_signals(void);
 int run_command(char *const argv[], const char *input, unsigned timeout_ms);
 
+typedef enum { PROVIDER_ELEVENLABS, PROVIDER_GEMINI } Provider;
 typedef struct {
     json_object *json;
+    Provider provider;
     const char *device;
     bool punctuation;
     bool fillers;
@@ -52,10 +54,14 @@ typedef struct {
 } Config;
 int config_load(Config *c, unsigned key_index);
 int config_read(Config *c);
+int config_key(Config *c, unsigned index);
 void config_free(Config *c);
 const char *keyterms_error(json_object *terms);
+const char *provider_key_name(Provider provider);
+const char *provider_label(Provider provider);
 void trim_whitespace(char *text);
-char *scribe_url(CURL *curl, Config *c);
+char *transcription_url(CURL *curl, Config *c);
+char *gemini_setup(Config *c);
 void format_transcript(char *text, bool punctuation);
 void remove_fillers(char *text);
 bool transcript_blank(const char *text);

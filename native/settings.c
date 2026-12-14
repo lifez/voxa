@@ -38,7 +38,6 @@ static int save(const char *path, const char *data, mode_t mode) {
     if (ok && !rename(temp, path)) return 0;
     unlink(temp); return -1;
 }
-#ifndef __APPLE__
 static char *read_text(const char *path) {
     FILE *file = fopen(path, "rb");
     if (!file) return NULL;
@@ -50,7 +49,6 @@ static char *read_text(const char *path) {
     if (bad) { free(data); return NULL; }
     data[n] = 0; return data;
 }
-#endif
 static bool available(const char *command) {
     const char *path = getenv("PATH");
     if (!path) return false;
@@ -87,33 +85,62 @@ static int ask(const char *label, const char *current, bool secret, char *out, s
     out[used] = 0;
     return complete && !overflow ? 0 : -1;
 }
+// Each provider keeps its own line in env, so switching back keeps the other provider's keys.
 static int edit_key(void) {
-    char input[4096] = "", path[4096], data[4200];
+    Config c;
+    if (config_read(&c)) return -1;
+    char choice[64], input[4096] = "", path[4096], prompt[128], *env = NULL, *data = NULL;
     int result = -1;
-    if (config_path(path, sizeof(path), "env") ||
-        ask("ElevenLabs keys (1–5 comma-separated; blank keeps current)", "", true, input, sizeof(input))) goto out;
-    if (!*input) {
-        Config c;
-        result = config_load(&c, 0);
-        if (!result) config_free(&c);
-        goto out;
+    Provider previous = c.provider;
+    if (ask("Speech provider (elevenlabs or gemini)", previous == PROVIDER_GEMINI ? "gemini" : "elevenlabs", false, choice, sizeof(choice))) goto out;
+    if (*choice) {
+        if (!strcmp(choice, "gemini")) c.provider = PROVIDER_GEMINI;
+        else if (!strcmp(choice, "elevenlabs")) c.provider = PROVIDER_ELEVENLABS;
+        else goto out;
     }
-    char normalized[4096] = "", *cursor = input, *key; unsigned count = 0;
-    while ((key = strsep(&cursor, ","))) {
-        while (isspace((unsigned char)*key)) key++;
-        size_t n = strlen(key);
-        while (n && isspace((unsigned char)key[n-1])) key[--n] = 0;
-        if (!n || ++count > 5) goto out;
-        for (size_t i = 0; i < n; i++) if (!strchr("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._~-", key[i])) goto out;
-        if (count > 1) strcat(normalized, ",");
-        strcat(normalized, key);
+    snprintf(prompt, sizeof(prompt), "%s keys (1–5 comma-separated; blank keeps current)", provider_label(c.provider));
+    if (config_path(path, sizeof(path), "env") || ask(prompt, "", true, input, sizeof(input))) goto out;
+    if (*input) {
+        char normalized[4096] = "", *cursor = input, *key; unsigned count = 0;
+        while ((key = strsep(&cursor, ","))) {
+            while (isspace((unsigned char)*key)) key++;
+            size_t n = strlen(key);
+            while (n && isspace((unsigned char)key[n-1])) key[--n] = 0;
+            if (!n || ++count > 5) goto out;
+            for (size_t i = 0; i < n; i++) if (!strchr("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._~-", key[i])) goto out;
+            if (count > 1) strcat(normalized, ",");
+            strcat(normalized, key);
+        }
+        env = read_text(path);
+        if (!env && errno != ENOENT) goto out;
+        size_t name = strlen(provider_key_name(c.provider)), size = (env ? strlen(env) : 0) + strlen(normalized) + name + 4;
+        if (!(data = calloc(size, 1))) { secure_clear(normalized, sizeof(normalized)); goto out; }
+        bool replaced = false;
+        for (char *rest = env, *line; rest && (line = strsep(&rest, "\n"));) {
+            if (!*line && !rest) break;
+            bool mine = !strncmp(line, provider_key_name(c.provider), name) && line[name] == '=';
+            if (mine && replaced) continue;
+            if (mine) { strcat(data, provider_key_name(c.provider)); strcat(data, "="); strcat(data, normalized); replaced = true; }
+            else strcat(data, line);
+            strcat(data, "\n");
+        }
+        if (!replaced) { strcat(data, provider_key_name(c.provider)); strcat(data, "="); strcat(data, normalized); strcat(data, "\n"); }
+        secure_clear(normalized, sizeof(normalized));
+        if (save(path, data, 0600)) goto out;
+    } else if (config_key(&c, 0)) goto out;
+    if (c.provider != previous) {
+        json_object_object_add(c.json, "provider", json_object_new_string(c.provider == PROVIDER_GEMINI ? "gemini" : "elevenlabs"));
+        if (config_path(path, sizeof(path), "config.json") ||
+            save(path, json_object_to_json_string_ext(c.json, JSON_C_TO_STRING_PRETTY), 0600)) goto out;
     }
-    snprintf(data, sizeof(data), "ELEVENLABS_API_KEY=%s\n", normalized);
-    result = save(path, data, 0600);
-    secure_clear(normalized, sizeof(normalized));
-    if (!result) puts("API key saved; applies to the next recording. Environment overrides take precedence.");
+    printf("Using %s; applies to the next recording. Environment overrides take precedence.\n", provider_label(c.provider));
+    result = 0;
 out:
-    secure_clear(input, sizeof(input)); secure_clear(data, sizeof(data));
+    if (env) secure_clear(env, strlen(env));
+    if (data) secure_clear(data, strlen(data));
+    free(env); free(data);
+    secure_clear(input, sizeof(input));
+    config_free(&c);
     return result;
 }
 static int edit_vocabulary(void) {
@@ -122,10 +149,10 @@ static int edit_vocabulary(void) {
     int result = -1;
     char input[4096], path[4096];
     json_object *terms = json_object_object_get(c.json, "keyterms");
-    puts("Custom vocabulary — Scribe v2 Realtime\n"
+    puts("Custom vocabulary\n"
          "Up to 50 words or phrases, 20 Unicode characters each.\n"
-         "Vocabulary hints, not guaranteed replacements. Saved terms are sent to\n"
-         "ElevenLabs with transcription; keyterm prompting has an additional provider cost.");
+         "Vocabulary hints, not guaranteed replacements. Saved terms are sent to your\n"
+         "speech provider with transcription; ElevenLabs charges extra for keyterm prompting.");
     while (!quitting) {
         size_t count = json_object_array_length(terms);
         printf("\nSaved custom words (%zu/50):\n", count);
@@ -290,7 +317,7 @@ static int doctor(void) {
     for (const char *const *p = v->protocols; *p; p++) if (!strcmp(*p, "wss")) wss = true;
     printf("%s libcurl WSS support\n", wss ? "OK" : "FAIL"); failures += !wss;
     Config c; bool ok = !config_load(&c, 0);
-    printf("%s configuration and API key\n", ok ? "OK" : "FAIL"); failures += !ok;
+    printf("%s configuration and API key%s%s\n", ok ? "OK" : "FAIL", ok ? " for " : "", ok ? provider_label(c.provider) : ""); failures += !ok;
     if (ok) config_free(&c);
     char path[4096]; struct stat st;
     if (!config_path(path, sizeof(path), "env") && !stat(path, &st)) {
@@ -318,7 +345,7 @@ static int settings(bool setup) {
         return doctor();
     }
     while (!quitting) {
-        puts("\n1) API key  2) Language  3) Microphone  4) Final punctuation  5) Shortcuts  6) Custom vocabulary  7) Filler words  0) Done");
+        puts("\n1) Provider and API key  2) Language  3) Microphone  4) Final punctuation  5) Shortcuts  6) Custom vocabulary  7) Filler words  0) Done");
         char input[32];
         if (ask("Choose", "0", false, input, sizeof(input))) return 1;
         if (!*input || !strcmp(input, "0")) return 0;

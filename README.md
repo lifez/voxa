@@ -2,7 +2,7 @@
 
 Voice dictation for **Omarchy and macOS**, powered by a native **C daemon and CLI**. Start recording with a shortcut, speak, then stop to insert text into the focused app.
 
-Requires an internet connection and an **ElevenLabs API key with Speech to Text access**. Audio is streamed to ElevenLabs; transcription is not offline. No Node.js or npm is required.
+Requires an internet connection and an API key for one of two speech providers: **ElevenLabs** (Scribe v2 Realtime, needs Speech to Text access) or **Google Gemini** (Gemini Transcribe Live 1). Audio is streamed to the selected provider; transcription is not offline. No Node.js or npm is required.
 
 | Platform | Hold to record | Toggle recording | Cancel recording | Text insertion |
 |---|---|---|---|---|
@@ -23,7 +23,7 @@ voxa setup
 voxa doctor
 ```
 
-`voxa setup` runs in a terminal: enter your API key, choose language/microphone/punctuation and shortcuts, then enable the user service. Keys are hidden during input and saved with mode `600`. Existing config and keys are preserved. Shortcut changes back up `bindings.lua` and reject conflicting custom bindings.
+`voxa setup` runs in a terminal: choose a provider and enter its API key, choose language/microphone/punctuation and shortcuts, then enable the user service. Keys are hidden during input and saved with mode `600`. Existing config and keys are preserved. Shortcut changes back up `bindings.lua` and reject conflicting custom bindings.
 
 To try it, focus a **disposable text editor**, hold F10, speak, then release. Keep the editor focused until text appears. F11 starts/stops the same recording; Esc cancels it without committing or inserting text. On Linux, Escape is also forwarded to the focused app (even while recording), so normal Escape actions still work when idle. Use one mode at a time. For existing installations, reinstall with `bash scripts/install.sh`, then choose **5) Shortcuts** in `voxa settings` to add the cancel binding (default Escape, customizable). **Newlines may act as Enter**, including submitting a chat or terminal command.
 
@@ -40,7 +40,7 @@ bash scripts/install-macos.sh
 
 The installer builds `~/Applications/Voxa.app`. Its Swift shell captures audio in the app process, owns shortcuts and displays the OSD; the C daemon handles transcription and the CLI. No JavaScript runtime is bundled or launched.
 
-1. In the Voxa menu bar, choose **Set ElevenLabs API Key…**.
+1. In the Voxa menu bar, pick ElevenLabs or Gemini under **Speech Provider**, then choose **Set API Key…**.
 2. Grant **Microphone** and **Accessibility** to Voxa.app in System Settings → Privacy & Security. Allow Automation for System Events when prompted for paste.
 3. Choose **Enable / Retry Shortcuts**, then **Test microphone (speak for 2 seconds)**. Expect `mic OK (peak N)` with `N > 0`.
 4. Focus a disposable editor and try Command+Shift+R.
@@ -54,7 +54,7 @@ Only the system default microphone is supported. Use **Record Hold Shortcut…**
 ```sh
 voxa settings                    # terminal settings menu
 voxa status                      # idle / recording / committing
-voxa start                       # opens mic and connects to ElevenLabs
+voxa start                       # opens mic and connects to the speech provider
 voxa stop                        # finishes transcription and inserts text
 voxa toggle                      # start or stop
 voxa cancel                      # discard the current recording; no commit/insertion
@@ -65,7 +65,7 @@ voxa test-paste 'hello สวัสดี'     # inserts into focused app — us
 voxa test-osd                    # display-only preview; no mic/API/insertion
 ```
 
-`test-scribe` sends audio to ElevenLabs and uses quota. `test-paste` does not wait for you to focus another app. `test-osd` shares the real overlay; do not run during dictation. Empty transcripts are not inserted. Toggles and cancellation during transcription are ignored. On macOS, press **Esc while recording** to cancel (hold or toggle); Escape is unchanged when idle. Audio already streamed to ElevenLabs cannot be recalled; cancellation stops the session without committing a transcript or inserting text.
+`test-scribe` sends audio to the selected provider and uses quota. `test-paste` does not wait for you to focus another app. `test-osd` shares the real overlay; do not run during dictation. Empty transcripts are not inserted. Toggles and cancellation during transcription are ignored. On macOS, press **Esc while recording** to cancel (hold or toggle); Escape is unchanged when idle. Audio already streamed to the provider cannot be recalled; cancellation stops the session without committing a transcript or inserting text.
 
 ## Configuration
 
@@ -73,12 +73,13 @@ Use `voxa settings` or edit `${XDG_CONFIG_HOME:-~/.config}/voxa/config.json` ([e
 
 | Setting | Default | Meaning |
 |---|---|---|
+| `provider` | `"elevenlabs"` | Speech provider: `"elevenlabs"` (Scribe v2 Realtime) or `"gemini"` (`gemini-transcribe-live-1`). Switch with **1) Provider and API key** in `voxa settings` or **Speech Provider** in the macOS menu |
 | `language` | `"th"` | Primary language; `null` for automatic detection |
 | `secondaryLanguages` | `["en"]` | Additional languages; use `[]` with auto detection |
 | `audioDevice` | `"default"` | PipeWire source name/ID from `wpctl status`; macOS supports only `default` |
-| `keyterms` | `[]` | Custom vocabulary hints for Scribe v2 Realtime: up to 50 words/phrases, at most 20 Unicode characters each |
+| `keyterms` | `[]` | Custom vocabulary hints for the selected provider: up to 50 words/phrases, at most 20 Unicode characters each |
 | `stopPunctuation` | `false` | Remove a final `.` or `。`; `true` keeps it |
-| `removeFillers` | `true` | Remove filler words: sends `no_verbatim=true` to Scribe, then drops standalone hesitations Voxa recognizes (`อ่า`, `อ้า`, `เอ่อ`, `อืม`, `อื้ม`, `อึม`, `อึ้ม`, `เอิ่ม`, `um`, `uh`, `uhm`, `erm`, `hm`, including stretched forms like `อ่าาา`, `ummm`). It only matches whole space-separated words, so `อ่าน` and `เอ่อล้น` stay. Words that carry meaning (`เออ`, `อ๋อ`, `อ่ะ`, `ah`) are kept. Toggle with **7) Filler words** in `voxa settings` |
+| `removeFillers` | `true` | Remove filler words: sends `no_verbatim=true` to Scribe, or uses Gemini's `SMART` mode (which also drops self-corrections and applies spoken edits like "scratch that"), then drops standalone hesitations Voxa recognizes (`อ่า`, `อ้า`, `เอ่อ`, `อืม`, `อื้ม`, `อึม`, `อึ้ม`, `เอิ่ม`, `um`, `uh`, `uhm`, `erm`, `hm`, including stretched forms like `อ่าาา`, `ummm`). It only matches whole space-separated words, so `อ่าน` and `เอ่อล้น` stay. Words that carry meaning (`เออ`, `อ๋อ`, `อ่ะ`, `ah`) are kept. Toggle with **7) Filler words** in `voxa settings` |
 | `debug` | `false` | Accepted for compatibility; C never logs transcript text |
 | `pasteCommand` | `"wtype"` | Legacy compatibility field; must remain `wtype`. Linux now uses native virtual-keyboard typing; macOS uses its paste helper |
 
@@ -90,19 +91,19 @@ Use `voxa settings` or edit `${XDG_CONFIG_HOME:-~/.config}/voxa/config.json` ([e
 
 Leading/trailing whitespace is trimmed when adding. Empty/whitespace-only entries, exact duplicates, control characters, more than 50 entries, and entries longer than 20 Unicode code points are rejected. Unicode terms (including Thai) and phrases are supported; combining marks count separately. Manually edited invalid vocabulary causes config loading to fail rather than silently dropping hints. An absent or empty `keyterms` list sends no vocabulary parameter.
 
-These are **vocabulary hints, not guaranteed replacements**. Saved terms are sent to **ElevenLabs with transcription**, and keyterm prompting has an **additional provider cost**. Avoid sensitive terms you do not want to share. See the official [keyterm prompting guide](https://elevenlabs.io/docs/eleven-api/guides/how-to/speech-to-text/batch/keyterm-prompting) and [realtime API reference](https://elevenlabs.io/docs/api-reference/speech-to-text/v-1-speech-to-text-realtime). Voxa uses `scribe_v2_realtime`, not batch Scribe v2: the larger batch vocabulary limits do not apply.
+These are **vocabulary hints, not guaranteed replacements**. Saved terms are sent to **the selected provider with transcription**; on ElevenLabs, keyterm prompting has an **additional provider cost**. Gemini receives them as `customVocabulary`; the 50-term limit is ElevenLabs' and applies to both. Avoid sensitive terms you do not want to share. See the official [keyterm prompting guide](https://elevenlabs.io/docs/eleven-api/guides/how-to/speech-to-text/batch/keyterm-prompting) and [realtime API reference](https://elevenlabs.io/docs/api-reference/speech-to-text/v-1-speech-to-text-realtime). Voxa uses `scribe_v2_realtime`, not batch Scribe v2: the larger batch vocabulary limits do not apply.
 
-**API keys:** enter 1–5 comma-separated keys in settings. Voxa rotates sequentially, one key per recording. This does not increase quota for keys sharing an account. Keys are read from `voxa/env` each recording; a nonempty `ELEVENLABS_API_KEY` environment variable overrides that file. Never put credentials in `config.json`, shell history or the repository.
+**API keys:** enter 1–5 comma-separated keys in settings. Voxa rotates sequentially, one key per recording. This does not increase quota for keys sharing an account. Keys are read from `voxa/env` each recording, which keeps one line per provider (`ELEVENLABS_API_KEY=`, `GEMINI_API_KEY=`), so switching providers keeps the other provider's keys. A nonempty `ELEVENLABS_API_KEY` or `GEMINI_API_KEY` environment variable overrides that file. Gemini keys come from Google AI Studio and are sent in the `x-goog-api-key` header, never in the URL. Never put credentials in `config.json`, shell history or the repository.
 
 ## Privacy and limits
 
 - Microphone capture only while recording; no saved audio or transcript files.
 - Logs contain state/errors/timings, not keys or transcript text. `test-scribe` explicitly prints its transcript.
-- ElevenLabs data retention depends on your account policy.
+- Data retention depends on your ElevenLabs account policy or Gemini API terms (on Gemini's free tier, Google may use inputs to improve its products).
 - Omarchy uses a native Wayland virtual keyboard without reading/writing the clipboard. Each transcript gets one keymap using only physical writing-key codes, avoiding modifier/function-key collisions. Up to 384 distinct characters per transcript; larger alphabets are rejected before typing.
 - macOS snapshots readable clipboard types, pastes, then restores after 250 ms unless another copy changed it. Restoration is best-effort; slow apps may miss the paste and clipboard history tools may retain the temporary transcript.
 - Recordings are limited to **60 seconds**; exceeding the limit cancels the session. Linux insertion allows two seconds plus 6 ms per character, capped at 62 seconds; macOS allows two seconds. Focus is not restored automatically.
-- Offline integration tests use mocks. They do not prove real ElevenLabs transcription quality or compatibility with every target app.
+- Offline integration tests use mocks. They do not prove real ElevenLabs or Gemini transcription quality or compatibility with every target app.
 
 ## Troubleshooting
 

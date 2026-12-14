@@ -16,6 +16,59 @@ private struct Shortcut: Codable, Equatable {
     }
 }
 
+private func configURL(_ file: String) -> URL {
+    let base = ProcessInfo.processInfo.environment["XDG_CONFIG_HOME"].flatMap { $0.isEmpty ? nil : $0 }
+        ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config").path
+    return URL(fileURLWithPath: base).appendingPathComponent("voxa/\(file)")
+}
+
+private func writeAtomically(_ data: Data, to url: URL) throws {
+    let directory = url.deletingLastPathComponent()
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    let temporary = directory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: temporary) }
+    let fd = Darwin.open(temporary.path, O_WRONLY | O_CREAT | O_EXCL, 0o600)
+    guard fd >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+    let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+    try handle.write(contentsOf: data)
+    try handle.close()
+    guard Darwin.rename(temporary.path, url.path) == 0 else {
+        throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+    }
+}
+
+private enum Provider: String, CaseIterable {
+    case elevenlabs, gemini
+
+    var label: String { self == .gemini ? "Gemini" : "ElevenLabs" }
+    var keyName: String { self == .gemini ? "GEMINI_API_KEY" : "ELEVENLABS_API_KEY" }
+
+    static func current() -> Provider {
+        guard let data = try? Data(contentsOf: configURL("config.json")),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let name = object["provider"] as? String else { return .elevenlabs }
+        return Provider(rawValue: name) ?? .elevenlabs
+    }
+
+    func select() throws {
+        let url = configURL("config.json")
+        var object: [String: Any] = [:]
+        do {
+            guard let parsed = try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any] else {
+                throw NSError(domain: "Voxa.Provider", code: 1, userInfo: [NSLocalizedDescriptionKey: "config.json must contain a JSON object."])
+            }
+            object = parsed
+        } catch CocoaError.fileReadNoSuchFile {}
+        object["provider"] = rawValue
+        try writeAtomically(JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys]), to: url)
+    }
+
+    func hasKey() -> Bool {
+        (try? String(contentsOf: configURL("env"), encoding: .utf8))?
+            .range(of: "(?m)^\(keyName)=.+$", options: .regularExpression) != nil
+    }
+}
+
 private struct VocabularyConfig {
     let url: URL
     private let original: Data?
@@ -73,18 +126,7 @@ private struct VocabularyConfig {
         updated["keyterms"] = terms
         let data = try JSONSerialization.data(withJSONObject: updated, options: [.prettyPrinted, .sortedKeys])
         guard data.count < 65536 else { throw Self.error("config.json is too large to save.") }
-        let directory = url.deletingLastPathComponent()
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        let temporary = directory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: temporary) }
-        let fd = Darwin.open(temporary.path, O_WRONLY | O_CREAT | O_EXCL, 0o600)
-        guard fd >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
-        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-        try handle.write(contentsOf: data)
-        try handle.close()
-        guard Darwin.rename(temporary.path, url.path) == 0 else {
-            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
-        }
+        try writeAtomically(data, to: url)
     }
 
     private static func error(_ message: String) -> NSError {
@@ -93,7 +135,7 @@ private struct VocabularyConfig {
 }
 
 // Microphone capture lives in this app process, not the C daemon: TCC grants the app itself.
-final class Voxa: NSObject, NSApplicationDelegate {
+final class Voxa: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var server: Int32 = -1
     private var osdServer: Int32 = -1
     private var osdPanel: NSPanel?
@@ -127,7 +169,17 @@ final class Voxa: NSObject, NSApplicationDelegate {
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         item.button?.title = "Voxa"
         let menu = NSMenu()
-        menu.addItem(NSMenuItem(title: "Set ElevenLabs API Key…", action: #selector(setAPIKey), keyEquivalent: ""))
+        let providers = NSMenu()
+        providers.delegate = self
+        for provider in Provider.allCases {
+            let choice = NSMenuItem(title: provider.label, action: #selector(selectProvider), keyEquivalent: "")
+            choice.representedObject = provider.rawValue
+            providers.addItem(choice)
+        }
+        let providerItem = NSMenuItem(title: "Speech Provider", action: nil, keyEquivalent: "")
+        providerItem.submenu = providers
+        menu.addItem(providerItem)
+        menu.addItem(NSMenuItem(title: "Set API Key…", action: #selector(setAPIKey), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "Custom Vocabulary…", action: #selector(editVocabulary), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "Record Hold Shortcut…", action: #selector(recordHold), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "Record Toggle Shortcut…", action: #selector(recordToggle), keyEquivalent: ""))
@@ -487,16 +539,27 @@ final class Voxa: NSObject, NSApplicationDelegate {
     }
 #endif
 
+    // The terminal settings can change the provider too; read it each time the submenu opens.
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        let current = Provider.current()
+        for item in menu.items { item.state = item.representedObject as? String == current.rawValue ? .on : .off }
+    }
+
+    @objc private func selectProvider(_ sender: NSMenuItem) {
+        guard let name = sender.representedObject as? String, let provider = Provider(rawValue: name) else { return }
+        do { try provider.select() }
+        catch { showKeyError("Could not switch to \(provider.label): \(error.localizedDescription)"); return }
+        if !provider.hasKey() { setAPIKey() }
+    }
+
     @objc fileprivate func editVocabulary() {
-        let base = ProcessInfo.processInfo.environment["XDG_CONFIG_HOME"].flatMap { $0.isEmpty ? nil : $0 }
-            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config").path
-        let url = URL(fileURLWithPath: base).appendingPathComponent("voxa/config.json")
+        let url = configURL("config.json")
         NSApp.activate(ignoringOtherApps: true)
         do {
             let config = try VocabularyConfig(url: url)
             let alert = NSAlert()
             alert.messageText = "Custom Vocabulary"
-            let instructions = "One word or phrase per line. Add a line to add a term; delete a line to remove it. Blank lines are ignored.\n\nUp to 50 terms, 20 Unicode characters each. Saved terms apply to the next recording.\n\nThese are hints, not guaranteed replacements. Terms are sent to ElevenLabs, with an additional provider cost."
+            let instructions = "One word or phrase per line. Add a line to add a term; delete a line to remove it. Blank lines are ignored.\n\nUp to 50 terms, 20 Unicode characters each. Saved terms apply to the next recording.\n\nThese are hints, not guaranteed replacements. Terms are sent to your speech provider; ElevenLabs charges extra for them."
             alert.informativeText = instructions
             alert.addButton(withTitle: "Save")
             alert.addButton(withTitle: "Cancel")
@@ -535,12 +598,12 @@ final class Voxa: NSObject, NSApplicationDelegate {
     }
 
     @objc private func setAPIKey() {
-        let config = ProcessInfo.processInfo.environment["XDG_CONFIG_HOME"] ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config").path
-        let path = URL(fileURLWithPath: config).appendingPathComponent("voxa/env")
-        let hasKey = (try? String(contentsOf: path, encoding: .utf8))?.range(of: #"(?m)^ELEVENLABS_API_KEY=.+$"#, options: .regularExpression) != nil
+        let provider = Provider.current()
+        let path = configURL("env")
+        let hasKey = provider.hasKey()
         let alert = NSAlert()
-        alert.messageText = "ElevenLabs API Key"
-        alert.informativeText = "Enter 1–5 keys separated by commas. Enable Speech to Text for each. \(hasKey ? "Leave blank to keep saved keys." : "Enter a key to start dictating.")"
+        alert.messageText = "\(provider.label) API Key"
+        alert.informativeText = "Enter 1–5 keys separated by commas. \(hasKey ? "Leave blank to keep saved keys." : "Enter a key to start dictating.")"
         alert.addButton(withTitle: "Save")
         alert.addButton(withTitle: "Cancel")
         let field = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 24))
@@ -555,17 +618,18 @@ final class Voxa: NSObject, NSApplicationDelegate {
             showKeyError("Enter 1–5 valid API keys separated by commas.")
             return
         }
-        do {
-            try FileManager.default.createDirectory(at: path.deletingLastPathComponent(), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            let temp = path.deletingLastPathComponent().appendingPathComponent(UUID().uuidString)
-            defer { try? FileManager.default.removeItem(at: temp) }
-            let fd = Darwin.open(temp.path, O_WRONLY | O_CREAT | O_EXCL, 0o600)
-            guard fd >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
-            let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-            try handle.write(contentsOf: Data("ELEVENLABS_API_KEY=\(keys.joined(separator: ","))\n".utf8))
-            try handle.close()
-            guard Darwin.rename(temp.path, path.path) == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
-        } catch { showKeyError("Could not save API key: \(error.localizedDescription)") }
+        // Keep the other provider's keys so switching back needs no re-entry.
+        let line = "\(provider.keyName)=\(keys.joined(separator: ","))"
+        var replaced = false
+        var lines: [String] = ((try? String(contentsOf: path, encoding: .utf8)) ?? "").components(separatedBy: "\n").filter { !$0.isEmpty }.compactMap { current in
+            guard current.hasPrefix(provider.keyName + "=") else { return current }
+            if replaced { return nil }
+            replaced = true
+            return line
+        }
+        if !replaced { lines.append(line) }
+        do { try writeAtomically(Data((lines.joined(separator: "\n") + "\n").utf8), to: path) }
+        catch { showKeyError("Could not save API key: \(error.localizedDescription)") }
     }
 
     private func showKeyError(_ message: String) {

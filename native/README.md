@@ -15,15 +15,15 @@ native/voxa --socket /tmp/voxa-evaluation-PID/control.sock status
 
 The parent directory must be user-owned and not writable by others. Socket permissions are `600`; peer UID is checked. A persistent `.lock` file prevents competing daemons. Do not run simultaneous recordings through different daemons.
 
-`start` opens the mic and sends audio to ElevenLabs; `stop` commits and inserts into the app focused at completion. `cancel` discards a recording without committing or inserting text; it is ignored once committing starts. Audio already streamed cannot be recalled. A `recording` reply acknowledges worker startup, not successful mic/API initialization. See the root README for installation, configuration and commands.
+`start` opens the mic and sends audio to the configured provider (ElevenLabs or Gemini); `stop` commits and inserts into the app focused at completion. `cancel` discards a recording without committing or inserting text; it is ignored once committing starts. Audio already streamed cannot be recalled. A `recording` reply acknowledges worker startup, not successful mic/API initialization. See the root README for installation, configuration and commands.
 
 ## Implementation
 
 - `main.c`: bounded nonblocking Unix control server; `idle` / `recording` / `committing` state machine; one forked worker per recording; responsive controls during commit.
-- `session.c`: concurrent microphone capture and TLS/WebSocket connection via libcurl multi; PCM16 LE, 16 kHz mono; 200 ms frames and a final audio tail for manual commit; fragmented response handling.
+- `session.c`: concurrent microphone capture and TLS/WebSocket connection via libcurl multi; PCM16 LE, 16 kHz mono; 200 ms frames and a final audio tail for manual commit; fragmented response handling. ElevenLabs commits with its last audio chunk. Gemini Live sends `setup`, waits for `setupComplete`, brackets the recording with `activityStart`/`activityEnd` (automatic activity detection disabled) and finishes on `turnComplete`; verbatim segments are appended, while `SMART` transcripts replace the text.
 - `platform.c`: descriptor lifecycle, peer credentials, runtime paths, microphone and insertion adapters. Linux uses `pw-record` and the native virtual keyboard; macOS connects to the Swift app's private PCM socket and invokes the bundled paste helper.
 - `keyboard.c`: clipboard-free Wayland insertion in a bounded child process; validates UTF-8 before typing, builds one keymap per transcript and uses only evdev writing-key codes to avoid Ghostty/GTK interpreting text as modifiers/function keys. Two levels and four groups support 384 distinct symbols; larger alphabets fail before typing.
-- `config.c`: strict JSON config, sequential key rotation, URL encoding, Unicode whitespace and punctuation handling. Config/key files reload per recording.
+- `config.c`: strict JSON config, provider selection and per-provider keys, sequential key rotation, URL encoding, Unicode whitespace and punctuation handling. Config/key files reload per recording.
 - `settings.c`: secure terminal setup/settings, conflict-safe managed bindings, doctor and live diagnostics. API key entry disables echo and atomic saves use mode `600`.
 - `osd.c`: bounded asynchronous display queue. Linux calls the Omarchy plugin; macOS sends states to the app's OSD socket. `--no-osd` disables display calls.
 

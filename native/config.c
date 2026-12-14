@@ -17,9 +17,16 @@ static bool string_ok(json_object *v) {
     return json_object_is_type(v, json_type_string) &&
         strlen(json_object_get_string(v)) == (size_t)json_object_get_string_len(v);
 }
-static int load_key(Config *c, unsigned index) {
-    char input[4096] = "", path[4096];
-    const char *env = getenv("ELEVENLABS_API_KEY");
+const char *provider_key_name(Provider provider) {
+    return provider == PROVIDER_GEMINI ? "GEMINI_API_KEY" : "ELEVENLABS_API_KEY";
+}
+const char *provider_label(Provider provider) {
+    return provider == PROVIDER_GEMINI ? "Gemini" : "ElevenLabs";
+}
+int config_key(Config *c, unsigned index) {
+    char input[4096] = "", path[4096], prefix[64];
+    snprintf(prefix, sizeof(prefix), "%s=", provider_key_name(c->provider));
+    const char *env = getenv(provider_key_name(c->provider));
     if (env && *env) {
         if (strlen(env) >= sizeof(input)) return -1;
         strcpy(input, env);
@@ -29,7 +36,6 @@ static int load_key(Config *c, unsigned index) {
         if (!f) return -1;
         char line[8192];
         while (fgets(line, sizeof(line), f)) {
-            const char *prefix = "ELEVENLABS_API_KEY=";
             if (strncmp(line, prefix, strlen(prefix))) continue;
             char *value = line + strlen(prefix);
             value[strcspn(value, "\r\n")] = 0;
@@ -62,7 +68,7 @@ static int load_key(Config *c, unsigned index) {
 }
 int config_load(Config *c, unsigned key_index) {
     if (config_read(c)) return -1;
-    if (load_key(c, key_index)) { config_free(c); return -1; }
+    if (config_key(c, key_index)) { config_free(c); return -1; }
     return 0;
 }
 int config_read(Config *c) {
@@ -91,7 +97,7 @@ int config_read(Config *c) {
             return -1;
         }
     } else if (errno != ENOENT) return -1;
-    c->json = json_tokener_parse("{\"language\":\"th\",\"secondaryLanguages\":[\"en\"],\"audioDevice\":\"default\",\"keyterms\":[],\"debug\":false,\"pasteCommand\":\"wtype\",\"stopPunctuation\":false,\"removeFillers\":true}");
+    c->json = json_tokener_parse("{\"language\":\"th\",\"secondaryLanguages\":[\"en\"],\"audioDevice\":\"default\",\"keyterms\":[],\"debug\":false,\"pasteCommand\":\"wtype\",\"stopPunctuation\":false,\"removeFillers\":true,\"provider\":\"elevenlabs\"}");
     if (!c->json) { if (user) json_object_put(user); return -1; }
     if (user) {
         json_object_object_foreach(user, name, value) {
@@ -101,7 +107,11 @@ int config_read(Config *c) {
         }
         json_object_put(user);
     }
-    json_object *v = json_object_object_get(c->json, "language");
+    json_object *v = json_object_object_get(c->json, "provider");
+    if (!string_ok(v)) goto invalid;
+    if (!strcmp(json_object_get_string(v), "gemini")) c->provider = PROVIDER_GEMINI;
+    else if (strcmp(json_object_get_string(v), "elevenlabs")) goto invalid;
+    v = json_object_object_get(c->json, "language");
     if (v) {
         if (!string_ok(v)) goto invalid;
         const char *s = json_object_get_string(v);
@@ -146,7 +156,12 @@ static int query_add(CURL *curl, char **url, const char *name, const char *value
     free(*url); *url = next;
     return 0;
 }
-char *scribe_url(CURL *curl, Config *c) {
+// The API key travels in a header, never in the URL.
+static char *gemini_url(void) {
+    return strdup("wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent");
+}
+char *transcription_url(CURL *curl, Config *c) {
+    if (c->provider == PROVIDER_GEMINI) return gemini_url();
     char *url = strdup("wss://api.elevenlabs.io/v1/speech-to-text/realtime?model_id=scribe_v2_realtime&audio_format=pcm_16000&commit_strategy=manual");
     if (!url) return NULL;
     json_object *language = json_object_object_get(c->json, "language");
@@ -161,6 +176,44 @@ char *scribe_url(CURL *curl, Config *c) {
     return url;
 fail:
     free(url); return NULL;
+}
+// Push-to-talk: manual activity bounds one turn, so turnComplete marks the final transcript.
+// SMART mode is Gemini's counterpart of Scribe's no_verbatim: it drops fillers and self-corrections.
+char *gemini_setup(Config *c) {
+    json_object *languages = json_object_new_array(), *vocabulary = json_object_new_array();
+    json_object *language = json_object_object_get(c->json, "language");
+    if (language) {
+        json_object_array_add(languages, json_object_new_string(json_object_get_string(language)));
+        json_object *secondary = json_object_object_get(c->json, "secondaryLanguages");
+        for (size_t i = 0; i < json_object_array_length(secondary); i++)
+            json_object_array_add(languages, json_object_get(json_object_array_get_idx(secondary, i)));
+    }
+    json_object *terms = json_object_object_get(c->json, "keyterms");
+    for (size_t i = 0; i < json_object_array_length(terms); i++)
+        json_object_array_add(vocabulary, json_object_get(json_object_array_get_idx(terms, i)));
+    json_object *transcription = json_object_new_object();
+    json_object_object_add(transcription, "languageCodes", languages);
+    if (json_object_array_length(vocabulary)) json_object_object_add(transcription, "customVocabulary", vocabulary);
+    else json_object_put(vocabulary);
+    if (c->fillers) json_object_object_add(transcription, "mode", json_object_new_string("SMART"));
+    json_object *modalities = json_object_new_array();
+    json_object_array_add(modalities, json_object_new_string("TEXT"));
+    json_object *generation = json_object_new_object();
+    json_object_object_add(generation, "responseModalities", modalities);
+    json_object *detection = json_object_new_object();
+    json_object_object_add(detection, "disabled", json_object_new_boolean(true));
+    json_object *input = json_object_new_object();
+    json_object_object_add(input, "automaticActivityDetection", detection);
+    json_object *setup = json_object_new_object();
+    json_object_object_add(setup, "model", json_object_new_string("models/gemini-transcribe-live-1"));
+    json_object_object_add(setup, "generationConfig", generation);
+    json_object_object_add(setup, "realtimeInputConfig", input);
+    json_object_object_add(setup, "inputAudioTranscription", transcription);
+    json_object *message = json_object_new_object();
+    json_object_object_add(message, "setup", setup);
+    char *result = strdup(json_object_to_json_string_ext(message, JSON_C_TO_STRING_PLAIN | JSON_C_TO_STRING_NOSLASHESCAPE));
+    json_object_put(message);
+    return result;
 }
 // ECMAScript whitespace/line terminators used by String.trim and /\s/.
 static size_t whitespace(const char *s) {

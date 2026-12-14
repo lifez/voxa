@@ -104,7 +104,8 @@ elif role == 'omarchy-shell':
 
 class Fixture:
     def __init__(self, case, config=None, text="สวัสดี hello.", delay=0,
-                 error=False, no_response=False, no_osd=False, extra_env=None, http_error=False):
+                 error=False, no_response=False, no_osd=False, extra_env=None, http_error=False,
+                 gemini_segments=None):
         self.tmp = tempfile.TemporaryDirectory(prefix="voxa-")
         self.dir = Path(self.tmp.name)
         self.config = self.dir / "voxa"
@@ -122,9 +123,32 @@ class Fixture:
         self.env.pop("HYPRLAND_INSTANCE_SIGNATURE", None)
         self.env.update(extra_env or {})
         self.text = text
-        self.chunks, self.keys, self.errors, self.requests = [], [], [], []
+        self.chunks, self.keys, self.errors, self.requests, self.setups = [], [], [], [], []
         self.clients = set()
         fixture = self
+
+        # Gemini Live: setup, then setupComplete; transcripts follow activityEnd, in binary frames.
+        def gemini_session(sock):
+            opcode, raw = read_frame(sock)
+            fixture.setups.append(json.loads(raw))
+            time.sleep(delay)
+            send_frame(sock, '{"setupComplete":{}}', opcode=2)
+            while True:
+                opcode, raw = read_frame(sock)
+                if opcode == 8:
+                    return
+                if opcode != 1:
+                    continue
+                event = json.loads(raw)["realtimeInput"]
+                fixture.chunks.append(event)
+                if "activityEnd" not in event or no_response:
+                    continue
+                send_frame(sock, json.dumps({"serverContent": {"interimInputTranscription": {"text": "MUST_NOT_TYPE"}}}), opcode=2)
+                for segment in gemini_segments:
+                    message = json.dumps({"serverContent": {"inputTranscription": {"text": segment, "languageCode": "th"}}}, ensure_ascii=False).encode()
+                    send_frame(sock, message[:10], opcode=2, final=False)
+                    send_frame(sock, message[10:], opcode=0)
+                send_frame(sock, '{"serverContent":{"turnComplete":true}}', opcode=2)
 
         class Handler(socketserver.BaseRequestHandler):
             def handle(self):
@@ -139,7 +163,8 @@ class Fixture:
                             raise ValueError("large HTTP headers")
                     headers = dict(line.split(": ", 1) for line in request.decode().split("\r\n")[1:] if ": " in line)
                     headers = {k.lower(): v for k, v in headers.items()}
-                    fixture.keys.append(headers["xi-api-key"])
+                    gemini = "x-goog-api-key" in headers
+                    fixture.keys.append(headers["x-goog-api-key" if gemini else "xi-api-key"])
                     fixture.requests.append(request.decode().split("\r\n")[0].split()[1])
                     if http_error:
                         sock.sendall(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
@@ -149,6 +174,8 @@ class Fixture:
                     if error:
                         send_frame(sock, '{"message_type":"authentication_error","message":"test-key-1 MUST_NOT_LOG"}')
                         return
+                    if gemini:
+                        return gemini_session(sock)
                     time.sleep(delay)
                     send_frame(sock, '{"message_type":"session_started"}')
                     while True:
@@ -404,10 +431,11 @@ class NativeTests(unittest.TestCase):
         self.assertIn("microphone exited unexpectedly", f.logs())
 
     def test_commit_timeout(self):
-        f = Fixture(self, no_response=True)
-        f.dictation()
-        self.assertIn("Scribe commit timed out", f.logs())
-        self.assertFalse((f.dir / "text").exists())
+        for config in [{}, {"provider": "gemini"}]:
+            f = Fixture(self, config=config, no_response=True, gemini_segments=[], extra_env={"GEMINI_API_KEY": "gem-key"})
+            f.dictation()
+            self.assertIn("transcription commit timed out", f.logs())
+            self.assertFalse((f.dir / "text").exists())
 
     def test_hung_osd(self):
         f = Fixture(self, extra_env={"HANG_OSD": "1"})
@@ -485,7 +513,9 @@ class NativeTests(unittest.TestCase):
         try:
             expect(b"Choose")
             os.write(master, b"1\n")
-            expect(b"blank keeps current")
+            expect(b"Speech provider (elevenlabs or gemini) [elevenlabs]")
+            os.write(master, b"\n")
+            expect(b"ElevenLabs keys (1")
             # Wait for terminal echo to be disabled before sending the secret.
             import termios
             until(lambda: not termios.tcgetattr(master)[3] & termios.ECHO)
@@ -509,6 +539,107 @@ class NativeTests(unittest.TestCase):
         f.dictation()
         self.assertEqual(f.keys, ["new-key-1"])
         self.assertEqual((f.dir / "text").read_text(), "สวัสดี hello.")
+
+    def test_gemini_verbatim_streaming_and_rotation(self):
+        f = Fixture(self, config={"provider": "gemini", "removeFillers": False}, delay=.3,
+                    gemini_segments=["สวัสดี", "hello."],
+                    extra_env={"ELEVENLABS_API_KEY": "", "GEMINI_API_KEY": "gem-key-1,gem-key-2"})
+        for _ in range(2):
+            f.dictation()
+            self.assertEqual((f.dir / "text").read_text(), "สวัสดี hello")
+        self.assertEqual(f.keys, ["gem-key-1", "gem-key-2"])
+        self.assertEqual(f.requests, ["/", "/"])
+        setup = f.setups[0]["setup"]
+        self.assertEqual(setup["model"], "models/gemini-transcribe-live-1")
+        self.assertEqual(setup["generationConfig"], {"responseModalities": ["TEXT"]})
+        self.assertEqual(setup["realtimeInputConfig"], {"automaticActivityDetection": {"disabled": True}})
+        self.assertEqual(setup["inputAudioTranscription"], {"languageCodes": ["th", "en"]})
+        turns = [[]]
+        for chunk in f.chunks:
+            turns[-1].append(chunk)
+            if "activityEnd" in chunk:
+                turns.append([])
+        self.assertEqual(turns[-1], [])
+        for turn in turns[:-1]:
+            self.assertEqual(turn[0], {"activityStart": {}})
+            self.assertEqual(turn[-1], {"activityEnd": {}})
+            self.assertGreater(len(turn), 2)
+            for chunk in turn[1:-1]:
+                self.assertEqual(chunk["audio"]["mimeType"], "audio/pcm;rate=16000")
+                pcm = base64.b64decode(chunk["audio"]["data"])
+                self.assertTrue(pcm and len(pcm) % 2 == 0 and set(pcm) == {1})
+        until(lambda: len(f.states()) == 6)
+        self.assertEqual(f.states(), ["recording", "committing", "done"] * 2)
+        self.assertNotRegex(f.logs(), "gem-key|สวัสดี|hello")
+
+    def test_gemini_smart_mode_replaces_transcript(self):
+        f = Fixture(self, config={"provider": "gemini", "keyterms": ["Jitta", "สวัสดี"], "language": None, "secondaryLanguages": []},
+                    gemini_segments=["Jitta", "Jitta สวัสดี hello."],
+                    extra_env={"GEMINI_API_KEY": "gem-key"})
+        f.dictation()
+        self.assertEqual((f.dir / "text").read_text(), "Jitta สวัสดี hello")
+        self.assertEqual(f.setups[0]["setup"]["inputAudioTranscription"],
+                         {"languageCodes": [], "customVocabulary": ["Jitta", "สวัสดี"], "mode": "SMART"})
+
+    def test_gemini_empty_turn_and_missing_key(self):
+        f = Fixture(self, config={"provider": "gemini"}, gemini_segments=[], extra_env={"GEMINI_API_KEY": "gem-key"})
+        f.dictation()
+        self.assertFalse((f.dir / "text").exists())
+        self.assertIn("empty transcript", f.logs())
+        g = Fixture(self, config={"provider": "gemini"}, gemini_segments=[], extra_env={"GEMINI_API_KEY": ""})
+        g.command("start")
+        until(lambda: "missing/invalid API key" in g.logs())
+        self.assertFalse(g.keys)
+
+    def test_settings_switch_provider_keeps_other_key(self):
+        f = Fixture(self, extra_env={"ELEVENLABS_API_KEY": "", "GEMINI_API_KEY": ""}, gemini_segments=["สวัสดี"])
+        (f.config / "env").write_text("ELEVENLABS_API_KEY=eleven-key\n")
+        master, slave = pty.openpty()
+        proc = subprocess.Popen([str(PRODUCTION), "settings"], stdin=slave, stdout=slave, stderr=slave, env=f.env)
+        os.close(slave)
+        pending = b""
+        def expect(text):
+            nonlocal pending
+            deadline = time.monotonic() + 4
+            while text not in pending and time.monotonic() < deadline:
+                if select.select([master], [], [], .1)[0]:
+                    pending += os.read(master, 8192)
+            self.assertIn(text, pending)
+            pending = pending.split(text, 1)[1]
+        try:
+            import termios
+            expect(b"Choose")
+            os.write(master, b"1\n")
+            expect(b"Speech provider")
+            os.write(master, b"gemini\n")
+            expect(b"Gemini keys (1")
+            until(lambda: not termios.tcgetattr(master)[3] & termios.ECHO)
+            os.write(master, b"\n")
+            expect(b"Invalid input")
+            os.write(master, b"1\n")
+            expect(b"Speech provider")
+            os.write(master, b"bogus\n")
+            expect(b"Invalid input")
+            os.write(master, b"1\n")
+            expect(b"Speech provider")
+            os.write(master, b"gemini\n")
+            expect(b"Gemini keys (1")
+            until(lambda: not termios.tcgetattr(master)[3] & termios.ECHO)
+            os.write(master, b"gem-key\n")
+            expect(b"Using Gemini")
+            expect(b"Choose")
+            os.write(master, b"0\n")
+            self.assertEqual(proc.wait(timeout=3), 0)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            os.close(master)
+        self.assertEqual((f.config / "env").read_text(), "ELEVENLABS_API_KEY=eleven-key\nGEMINI_API_KEY=gem-key\n")
+        self.assertEqual(json.loads((f.config / "config.json").read_text())["provider"], "gemini")
+        f.dictation()
+        self.assertEqual(f.keys, ["gem-key"])
+        self.assertEqual((f.dir / "text").read_text(), "สวัสดี")
 
     def test_production_endpoint_and_file_safety(self):
         result = subprocess.run([str(PRODUCTION), "--test-endpoint", "ws://127.0.0.1:1/", "daemon"], capture_output=True)

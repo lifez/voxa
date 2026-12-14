@@ -16,8 +16,13 @@ int main(void) {
     }
     if (curl_global_init(CURL_GLOBAL_DEFAULT)) { config_free(&config); return 1; }
     CURL *curl = curl_easy_init();
-    char *url = curl ? scribe_url(curl, &config) : NULL;
+    char *url = curl ? transcription_url(curl, &config) : NULL;
     if (url) puts(url);
+    if (url && config.provider == PROVIDER_GEMINI) {
+        char *setup = gemini_setup(&config);
+        if (setup) puts(setup); else { free(url); url = NULL; }
+        free(setup);
+    }
     int result = url ? 0 : 1;
     free(url);
     if (curl) curl_easy_cleanup(curl);
