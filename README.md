@@ -49,6 +49,10 @@ Only the system default microphone is supported. Use **Record Hold Shortcut…**
 
 **The new C/macOS path has not been built or live-tested on this Linux development machine.** See [macOS notes](docs/macos.md) before relying on it.
 
+## iPhone keyboard (experimental)
+
+A custom keyboard with a microphone button: tap it, speak, tap ✓, and the text is inserted into the current field without leaving the app. Build and setup: [iOS notes](ios/README.md).
+
 ## Commands
 
 ```sh

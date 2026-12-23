@@ -1,0 +1,78 @@
+name: Voxa
+options:
+  bundleIdPrefix: com.lifez
+  deploymentTarget:
+    iOS: "18.0"
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    TARGETED_DEVICE_FAMILY: "1"
+    CODE_SIGN_STYLE: Automatic
+    DEVELOPMENT_TEAM: ${VOXA_TEAM_ID}
+targets:
+  Voxa:
+    type: application
+    platform: iOS
+    sources: [App, Shared, ../shared]
+    dependencies:
+      - target: VoxaKeyboard
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.lifez.voxa
+    info:
+      path: App/Info.plist
+      properties:
+        CFBundleDisplayName: Voxa
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        NSMicrophoneUsageDescription: Voxa ใช้ไมโครโฟนเพื่อเปลี่ยนเสียงพูดเป็นข้อความ
+    entitlements:
+      path: App/App.entitlements
+      properties:
+        com.apple.security.application-groups: [group.com.lifez.voxa]
+  VoxaKeyboard:
+    type: app-extension
+    platform: iOS
+    sources: [Keyboard, Shared, ../shared/Comparison.swift]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.lifez.voxa.keyboard
+    info:
+      path: Keyboard/Info.plist
+      properties:
+        CFBundleDisplayName: Voxa
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSMicrophoneUsageDescription: Voxa ใช้ไมโครโฟนเพื่อเปลี่ยนเสียงพูดเป็นข้อความ
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.keyboard-service
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).KeyboardViewController
+          NSExtensionAttributes:
+            IsASCIICapable: true
+            PrefersRightToLeft: false
+            PrimaryLanguage: en-US
+            RequestsOpenAccess: true
+    entitlements:
+      path: Keyboard/Keyboard.entitlements
+      properties:
+        com.apple.security.application-groups: [group.com.lifez.voxa]
+  VoxaTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources: [Tests]
+    dependencies:
+      - target: Voxa
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+schemes:
+  Voxa:
+    build:
+      targets:
+        Voxa: all
+    test:
+      targets: [VoxaTests]

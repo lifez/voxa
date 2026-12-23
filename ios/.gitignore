@@ -1,0 +1,6 @@
+*.xcodeproj/
+build/
+App/Info.plist
+App/App.entitlements
+Keyboard/Info.plist
+Keyboard/Keyboard.entitlements
