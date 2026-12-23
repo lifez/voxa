@@ -12,9 +12,9 @@ The installed binary uses these shared libraries: keep them installed. This is a
 
 ## Architecture
 
-`Voxa.app/Contents/Resources/bin/voxa` runs the daemon and handles shortcut commands. It reads audio from `~/Library/Caches/voxa/mic.sock` and sends OSD states to `osd.sock`. The app owns microphone capture so macOS permission applies to the app rather than a subprocess. The control socket is `voxa.sock` in the same private directory.
+`Voxa.app/Contents/Resources/bin/voxa` runs the daemon and handles shortcut commands. It reads audio from `~/Library/Caches/voxa/mic.sock` and sends OSD states to `osd.sock`. The app owns microphone capture so macOS permission applies to the app rather than a subprocess. The control socket is `voxa.sock` in the same private directory. The app opens the microphone only for a `mic.sock` peer running the bundled `voxa` binary.
 
-`Resources/bin/voxa-paste` snapshots readable pasteboard types, pastes using System Events, and restores after a 250 ms grace period if the clipboard was not changed by another copy. This is best-effort; clipboard history can capture the temporary transcript.
+`Resources/bin/voxa-paste` snapshots readable pasteboard types, pastes using System Events, and restores after a 250 ms grace period if the clipboard was not changed by another copy. The paste keystroke gets three seconds, then the helper gives up and restores. This is best-effort; the temporary transcript carries the nspasteboard.org transient and concealed markers, and clipboard history that ignores them can still capture it.
 
 ## Custom vocabulary UI checks
 
@@ -30,7 +30,7 @@ The UI script requires Accessibility/Automation permission for System Events. It
 
 ## Manual validation required
 
-This port was implemented on Linux. **It has not been compiled or live-tested on macOS.** Linux mocked tests do not validate these integrations.
+This port was implemented on Linux. It compiles on Apple silicon, but **its system integrations have not been validated end to end.** Linux mocked tests do not validate these integrations.
 
 On a Mac:
 
