@@ -31,7 +31,7 @@ Item {
 
   Timer { id: autoHide; interval: 1300; onTriggered: root.close() }
   // Avoid a stale recording badge if the daemon crashes mid-keypress.
-  Timer { id: safety; interval: 120000; onTriggered: root.close() }
+  Timer { id: safety; interval: 720000; onTriggered: root.close() }
   Timer { interval: 500; running: root.opened && root.state === "recording"; repeat: true; onTriggered: root.pulse = !root.pulse }
 
   PanelWindow {

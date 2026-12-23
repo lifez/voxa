@@ -97,6 +97,8 @@ out:
     return result;
 }
 #define CLIENTS 32
+// Gemini closes transcription sessions at 10 minutes; leave time for the last words.
+#define RECORDING_LIMIT 570000
 typedef struct { int fd; char data[64]; size_t used; double deadline; } Client;
 
 static int private_directory(const char *path) {
@@ -129,6 +131,10 @@ static int serve(const char *path, const char *test_endpoint, bool show_osd) {
     pid_t worker = -1;
     const char *state = "idle";
     unsigned key_index = 0;
+    double recording_since = 0, recording_limit = RECORDING_LIMIT;
+#ifdef VOXA_TESTING
+    if (getenv("VOXA_TEST_LIMIT_MS")) recording_limit = atof(getenv("VOXA_TEST_LIMIT_MS"));
+#endif
     Client clients[CLIENTS];
     for (size_t i = 0; i < CLIENTS; i++) clients[i].fd = -1;
     struct stat st;
@@ -159,6 +165,11 @@ static int serve(const char *path, const char *test_endpoint, bool show_osd) {
                 osd_show(&osd, code == 0 ? "done" : code == 2 ? "hide" : "error");
                 fprintf(stderr, "[voxa-c] session %s\n", code == 0 || code == 2 ? "complete" : "failed");
             }
+        }
+        if (worker > 0 && !strcmp(state, "recording") && now_ms()-recording_since >= recording_limit &&
+            write(control, "s", 1) == 1) {
+            fprintf(stderr, "[voxa-c] recording limit reached; transcribing\n");
+            state = "committing"; osd_show(&osd, "committing");
         }
         struct pollfd fds[CLIENTS+1];
         fds[0] = (struct pollfd){listener, POLLIN, 0};
@@ -210,6 +221,7 @@ static int serve(const char *path, const char *test_endpoint, bool show_osd) {
                         close(channel[0]);
                         if (worker > 0) {
                             setpgid(worker, worker); control = channel[1]; state = "recording"; key_index++;
+                            recording_since = now_ms();
                             osd_show(&osd, "recording");
                         } else { close(channel[1]); osd_show(&osd, "error"); }
                     } else osd_show(&osd, "error");

@@ -102,7 +102,7 @@ These are **vocabulary hints, not guaranteed replacements**. Saved terms are sen
 - Data retention depends on your ElevenLabs account policy or Gemini API terms (on Gemini's free tier, Google may use inputs to improve its products).
 - Omarchy uses a native Wayland virtual keyboard without reading/writing the clipboard. Each transcript gets one keymap using only physical writing-key codes, avoiding modifier/function-key collisions. Up to 384 distinct characters per transcript; larger alphabets are rejected before typing.
 - macOS snapshots readable clipboard types, pastes, then restores after 250 ms unless another copy changed it. Restoration is best-effort; slow apps may miss the paste and clipboard history tools may retain the temporary transcript.
-- Recordings are limited to **60 seconds**; exceeding the limit cancels the session. Linux insertion allows two seconds plus 6 ms per character, capped at 62 seconds; macOS allows two seconds. Focus is not restored automatically.
+- Recordings are limited to **nine and a half minutes**, because Gemini sessions end at ten; at the limit, recording stops and is transcribed. If the service fails midway, the text transcribed so far is inserted. Linux insertion allows two seconds plus 6 ms per character, capped at 122 seconds; macOS allows two seconds. Focus is not restored automatically.
 - Offline integration tests use mocks. They do not prove real ElevenLabs or Gemini transcription quality or compatibility with every target app.
 
 ## Troubleshooting

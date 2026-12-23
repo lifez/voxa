@@ -150,7 +150,7 @@ int keyboard_insert(const char *text) {
     if (pid < 0) return -1;
     size_t characters = 0;
     for (const unsigned char *p = (const unsigned char *)text; *p; p++) if ((*p & 0xc0) != 0x80) characters++;
-    double deadline = now_ms() + 2000 + (characters < 10000 ? characters : 10000) * 6;
+    double deadline = now_ms() + 2000 + (characters < 20000 ? characters : 20000) * 6;
     while (!quitting && now_ms() < deadline) {
         int status;
         pid_t done = waitpid(pid, &status, WNOHANG);

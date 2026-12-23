@@ -105,7 +105,7 @@ elif role == 'omarchy-shell':
 class Fixture:
     def __init__(self, case, config=None, text="สวัสดี hello.", delay=0,
                  error=False, no_response=False, no_osd=False, extra_env=None, http_error=False,
-                 gemini_segments=None):
+                 gemini_segments=None, scribe_segments=None):
         self.tmp = tempfile.TemporaryDirectory(prefix="voxa-")
         self.dir = Path(self.tmp.name)
         self.config = self.dir / "voxa"
@@ -154,7 +154,7 @@ class Fixture:
             def handle(self):
                 sock = self.request
                 fixture.clients.add(sock)
-                sock.settimeout(12)
+                sock.settimeout(25)
                 try:
                     request = b""
                     while not request.endswith(b"\r\n\r\n"):
@@ -178,6 +178,7 @@ class Fixture:
                         return gemini_session(sock)
                     time.sleep(delay)
                     send_frame(sock, '{"message_type":"session_started"}')
+                    segments, uncommitted = iter(scribe_segments or []), 0
                     while True:
                         opcode, raw = read_frame(sock)
                         if opcode == 8:
@@ -186,8 +187,12 @@ class Fixture:
                             continue
                         event = json.loads(raw)
                         fixture.chunks.append(event)
-                        if event["commit"] and not no_response:
-                            response = json.dumps({"message_type": "committed_transcript", "text": fixture.text}, ensure_ascii=False).encode()
+                        uncommitted += len(base64.b64decode(event["audio_base_64"]))
+                        # Scribe commits by itself after about 36 seconds of audio.
+                        if (event["commit"] or uncommitted >= 36 * 32000) and not no_response:
+                            uncommitted = 0
+                            text = next(segments) if scribe_segments else fixture.text
+                            response = json.dumps({"message_type": "committed_transcript", "text": text}, ensure_ascii=False).encode()
                             send_frame(sock, response[:10], final=False)
                             send_frame(sock, b"test", opcode=9)
                             send_frame(sock, response[10:], opcode=0)
@@ -235,7 +240,7 @@ class Fixture:
         self.command("start")
         time.sleep(.2)
         self.command("stop")
-        until(lambda: self.command("status") == "idle", 10)
+        until(lambda: self.command("status") == "idle", 20)
 
     def stop(self):
         if self.child.poll() is None:
@@ -291,6 +296,34 @@ class NativeTests(unittest.TestCase):
                 self.assertEqual(len(pcm), 6400)
         self.assertIn("stop_to_done_ms=", f.logs())
         self.assertNotRegex(f.logs(), "test-key|สวัสดี|hello")
+
+    def test_long_scribe_recording_keeps_every_segment(self):
+        # The fake microphone delivers audio faster than real time.
+        f = Fixture(self, scribe_segments=["สวัสดี", "hello."])
+        f.command("start")
+        until(lambda: len(f.chunks) >= 40 * 5 or f.command("status") == "idle", 20)
+        self.assertEqual(f.command("status"), "recording", f.logs())
+        f.command("stop")
+        until(lambda: f.command("status") == "idle", 10)
+        self.assertEqual((f.dir / "text").read_text(), "สวัสดี hello")
+        self.assertEqual([i for i, chunk in enumerate(f.chunks) if chunk["commit"]], [149, len(f.chunks) - 1])
+
+    def test_recording_limit_transcribes(self):
+        f = Fixture(self, extra_env={"VOXA_TEST_LIMIT_MS": "300"})
+        f.command("start")
+        until(lambda: f.states()[-1:] == ["done"], 10)
+        self.assertEqual(f.states(), ["recording", "committing", "done"])
+        self.assertEqual((f.dir / "text").read_text(), "สวัสดี hello")
+
+    def test_late_failure_inserts_earlier_segments(self):
+        f = Fixture(self, scribe_segments=["สวัสดี"])
+        f.command("start")
+        until(lambda: len(f.chunks) >= 40 * 5, 20)
+        for sock in list(f.clients):
+            sock.shutdown(socket.SHUT_RDWR)
+        until(lambda: f.command("status") == "idle")
+        self.assertEqual((f.dir / "text").read_text(), "สวัสดี")
+        until(lambda: f.states()[-1:] == ["error"])
 
     def test_cancel_recording(self):
         f = Fixture(self)

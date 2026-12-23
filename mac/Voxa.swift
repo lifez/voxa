@@ -344,7 +344,7 @@ final class Voxa: NSObject, NSApplicationDelegate, NSMenuDelegate {
             osdPanel?.setFrameOrigin(NSPoint(x: frame.midX - 102.5, y: frame.minY + 67))
         }
         osdPanel?.orderFrontRegardless()
-        osdTimer = Timer.scheduledTimer(withTimeInterval: state == "done" || state == "error" ? 1.3 : 120, repeats: false) { [weak self] _ in
+        osdTimer = Timer.scheduledTimer(withTimeInterval: state == "done" || state == "error" ? 1.3 : 720, repeats: false) { [weak self] _ in
             self?.osdPanel?.orderOut(nil)
         }
     }

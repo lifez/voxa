@@ -11,6 +11,10 @@
 #define AUDIO_LIMIT (16000 * 2 * 12)
 #define MESSAGE_LIMIT (1024 * 1024)
 #define FRAME 6400
+// Scribe commits on its own after about 36 seconds. Committing earlier, at a pause, keeps
+// one transcript per commit sent, so the last one is recognizable.
+#define SEGMENT_MIN (16000 * 2 * 20)
+#define SEGMENT_MAX (16000 * 2 * 30)
 
 typedef struct {
     Provider provider;
@@ -22,6 +26,9 @@ typedef struct {
     size_t out_len, out_offset;
     bool opened, ready, activity_started, commit_sent, commit_frame;
     double commit_time;
+    unsigned pending_commits;
+    size_t segment_len;
+    double segment_level;
     char *transcript;
     bool smart;
 } Stream;
@@ -41,13 +48,26 @@ static char *base64(const unsigned char *data, size_t n) {
     }
     out[p] = 0; return out;
 }
-static int queue_message(Stream *s, char *message, bool commit) {
+static int queue_message(Stream *s, char *message, bool final) {
     if (!message) return -1;
-    s->outgoing = message; s->out_len = strlen(message); s->out_offset = 0; s->commit_frame = commit;
+    s->outgoing = message; s->out_len = strlen(message); s->out_offset = 0; s->commit_frame = final;
     return 0;
 }
+static bool ends_segment(Stream *s) {
+    int16_t samples[FRAME/2];
+    memcpy(samples, s->audio, FRAME);
+    double level = 0;
+    for (size_t i = 0; i < FRAME/2; i++) level += abs(samples[i]);
+    s->segment_len += FRAME; s->segment_level += level;
+    double average = s->segment_level*FRAME/(double)s->segment_len;
+    bool paused = s->segment_len >= SEGMENT_MIN && level < average/3;
+    if (!paused && s->segment_len < SEGMENT_MAX) return false;
+    s->segment_len = 0; s->segment_level = 0;
+    return true;
+}
 // Scribe commits with its last audio chunk; Gemini ends the turn with a separate activityEnd.
-static int queue_frame(Stream *s, size_t n, bool commit) {
+static int queue_frame(Stream *s, size_t n, bool final) {
+    bool commit = final || (s->provider == PROVIDER_ELEVENLABS && ends_segment(s));
     char *encoded = base64(s->audio, n), *message = NULL;
     if (!encoded) return -1;
     int len = s->provider == PROVIDER_GEMINI
@@ -56,7 +76,20 @@ static int queue_frame(Stream *s, size_t n, bool commit) {
     free(encoded);
     if (len < 0) return -1;
     memmove(s->audio, s->audio+n, s->audio_len-n); s->audio_len -= n;
-    return queue_message(s, message, commit);
+    if (commit) s->pending_commits++;
+    return queue_message(s, message, final);
+}
+static int add_segment(Stream *s, json_object *value, bool replace) {
+    if (!json_object_is_type(value, json_type_string) ||
+        strlen(json_object_get_string(value)) != (size_t)json_object_get_string_len(value)) return -1;
+    const char *segment = json_object_get_string(value);
+    const char *previous = replace || !s->transcript ? "" : s->transcript;
+    bool space = *previous && *segment && !strchr(" \n", previous[strlen(previous)-1]) && !strchr(" \n", *segment);
+    if (strlen(previous)+strlen(segment)+1 > MESSAGE_LIMIT) return -1;
+    char *next = NULL;
+    if (asprintf(&next, "%s%s%s", previous, space ? " " : "", segment) < 0) return -1;
+    free(s->transcript); s->transcript = next;
+    return 0;
 }
 static int handle_scribe(Stream *s, json_object *event, char **text) {
     json_object *type = json_object_object_get(event, "message_type");
@@ -64,24 +97,11 @@ static int handle_scribe(Stream *s, json_object *event, char **text) {
     if (!strcmp(name, "session_started")) s->ready = true;
     else if (!strcmp(name, "committed_transcript")) {
         json_object *value = json_object_object_get(event, "text");
-        if (!s->commit_sent || !json_object_is_type(value, json_type_string) ||
-            strlen(json_object_get_string(value)) != (size_t)json_object_get_string_len(value)) return -1;
-        *text = strdup(json_object_get_string(value));
+        if (!s->pending_commits || add_segment(s, value, false)) return -1;
+        if (--s->pending_commits || !s->commit_sent) return 0;
+        *text = strdup(s->transcript);
         return *text ? 1 : -1;
     } else if (strstr(name, "error")) return -1;
-    return 0;
-}
-// VERBATIM sends each finalized segment; SMART resends the whole edited text every time.
-static int gemini_segment(Stream *s, json_object *value) {
-    if (!json_object_is_type(value, json_type_string) ||
-        strlen(json_object_get_string(value)) != (size_t)json_object_get_string_len(value)) return -1;
-    const char *segment = json_object_get_string(value);
-    const char *previous = s->smart || !s->transcript ? "" : s->transcript;
-    bool space = *previous && *segment && !strchr(" \n", previous[strlen(previous)-1]) && !strchr(" \n", *segment);
-    if (strlen(previous)+strlen(segment)+1 > MESSAGE_LIMIT) return -1;
-    char *next = NULL;
-    if (asprintf(&next, "%s%s%s", previous, space ? " " : "", segment) < 0) return -1;
-    free(s->transcript); s->transcript = next;
     return 0;
 }
 static int handle_gemini(Stream *s, json_object *event, char **text) {
@@ -93,7 +113,8 @@ static int handle_gemini(Stream *s, json_object *event, char **text) {
         // A deletion by voice edit may leave text unset: the document is now empty.
         if (!json_object_object_get_ex(transcription, "text", &value)) value = NULL;
         json_object *empty = value ? NULL : json_object_new_string("");
-        int failed = gemini_segment(s, value ? value : empty);
+        // VERBATIM sends each finalized segment; SMART resends the whole edited text every time.
+        int failed = add_segment(s, value ? value : empty, s->smart);
         if (empty) json_object_put(empty);
         if (failed) return -1;
     }
@@ -155,7 +176,7 @@ int session_run(int control, Config *config, const char *test_endpoint, bool pri
     struct curl_slist *headers = NULL;
     char *url = NULL, *text = NULL;
     const char *error = "session initialization failed";
-    bool added = false, connected = false, stopping = false, drained = false;
+    bool abandoned = false, added = false, connected = false, stopping = false, drained = false;
     double started = now_ms(), stopped = 0, first_pcm = -1, ready_at = -1, drained_at = -1;
     curl_socket_t network = CURL_SOCKET_BAD;
     if (!curl || !multi || !stream) goto cleanup;
@@ -196,13 +217,12 @@ int session_run(int control, Config *config, const char *test_endpoint, bool pri
     fprintf(stderr, "[voxa-c] recording started\n");
     while (!quitting) {
         double now = now_ms();
-        if (!stopping && now-started >= 60000) { error = "recording exceeded 60 seconds"; goto cleanup; }
         if (!stream->ready && now-started >= 10000) { error = "transcription session timed out"; goto cleanup; }
-        if (stopping && now-stopped >= 18000) { error = "stop timed out"; goto cleanup; }
-        if (stream->commit_sent && now-stream->commit_time >= 8000) { error = "transcription commit timed out"; goto cleanup; }
+        if (stopping && now-stopped >= 25000) { error = "stop timed out"; goto cleanup; }
+        if (stream->commit_sent && now-stream->commit_time >= 15000) { error = "transcription commit timed out"; goto cleanup; }
         char command[16];
         ssize_t count = read(control, command, sizeof(command));
-        if (count == 0) { error = "control disconnected"; goto cleanup; }
+        if (count == 0) { error = "control disconnected"; abandoned = true; goto cleanup; }
         if (count < 0 && errno != EAGAIN && errno != EINTR) goto cleanup;
         if (count > 0 && memchr(command, 'c', (size_t)count)) {
             fprintf(stderr, "[voxa-c] session cancelled\n");
@@ -300,9 +320,17 @@ int session_run(int control, Config *config, const char *test_endpoint, bool pri
             poll(fds, 3, 10);
         }
     }
-    error = "session cancelled";
+    error = "session cancelled"; abandoned = true;
 cleanup:
     microphone_cleanup(mic, micfd);
+    // A late failure must not lose the segments already transcribed.
+    if (result == 1 && !abandoned && !text && stream && stream->transcript) {
+        text = stream->transcript; stream->transcript = NULL;
+        if (config->fillers) remove_fillers(text);
+        format_transcript(text, config->punctuation);
+        if (print_only) puts(text);
+        else if (!transcript_blank(text) && !insert_text(text)) fprintf(stderr, "[voxa-c] inserted partial transcript\n");
+    }
     if (result == 1) fprintf(stderr, "[voxa-c] %s\n", error);
     if (added) curl_multi_remove_handle(multi, curl);
     if (curl) curl_easy_cleanup(curl);
