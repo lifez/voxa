@@ -15,3 +15,4 @@ native/virtual-keyboard-client.h
 native/virtual-keyboard-protocol.c
 native/voxa-c
 native/voxa-c-test
+*.dSYM/
