@@ -53,6 +53,12 @@ class VocabularyTests(unittest.TestCase):
         self.assertEqual(result.stderr, "")
         self.assertEqual(self.request({"keyterms": [str(i) for i in range(50)]}).returncode, 0)
 
+    def test_gemini_endpoint(self):
+        result = self.request({"provider": "gemini"})
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stdout.splitlines()[0],
+                         "https://generativelanguage.googleapis.com/v1beta/models/gemini-transcribe-1:generateContent")
+
     def test_config_limits_and_no_diagnostic_content(self):
         for words in [[""], [" \t\u3000"], ["x" * 21], ["😀" * 21],
                       [str(i) for i in range(51)], ["same", "same"], [2],
@@ -109,7 +115,8 @@ class VocabularyTests(unittest.TestCase):
             ("a) Add", "r"), ("Number to remove", "1"),
             ("a) Add", "b"), ("Choose", "0")])
         self.assertIn("not guaranteed replacements", output)
-        self.assertIn("ElevenLabs with transcription", output)
+        self.assertIn("speech provider with transcription", output)
+        self.assertIn("ElevenLabs charges extra", output)
         self.assertIn("1) สวัสดี", output)
         config = json.loads(self.config.read_text())
         self.assertEqual(config["keyterms"], ["Jitta Wealth"])

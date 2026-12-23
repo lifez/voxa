@@ -97,7 +97,6 @@ out:
     return result;
 }
 #define CLIENTS 32
-// Gemini closes transcription sessions at 10 minutes; leave time for the last words.
 #define RECORDING_LIMIT 570000
 typedef struct { int fd; char data[64]; size_t used; double deadline; } Client;
 

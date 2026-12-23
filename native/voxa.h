@@ -65,7 +65,7 @@ const char *provider_key_name(Provider provider);
 const char *provider_label(Provider provider);
 void trim_whitespace(char *text);
 char *transcription_url(CURL *curl, Config *c);
-char *gemini_setup(Config *c);
+char *gemini_request(const Config *c, const char *wav_base64);
 void format_transcript(char *text, bool punctuation);
 void remove_fillers(char *text);
 bool transcript_blank(const char *text);

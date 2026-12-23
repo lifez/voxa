@@ -196,11 +196,9 @@ static int query_add(CURL *curl, char **url, const char *name, const char *value
     return 0;
 }
 // The API key travels in a header, never in the URL.
-static char *gemini_url(void) {
-    return strdup("wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent");
-}
 char *transcription_url(CURL *curl, Config *c) {
-    if (c->provider == PROVIDER_GEMINI) return gemini_url();
+    if (c->provider == PROVIDER_GEMINI)
+        return strdup("https://generativelanguage.googleapis.com/v1beta/models/gemini-transcribe-1:generateContent");
     char *url = strdup("wss://api.elevenlabs.io/v1/speech-to-text/realtime?model_id=scribe_v2_realtime&audio_format=pcm_16000&commit_strategy=manual");
     if (!url) return NULL;
     json_object *language = json_object_object_get(c->json, "language");
@@ -216,10 +214,9 @@ char *transcription_url(CURL *curl, Config *c) {
 fail:
     free(url); return NULL;
 }
-// Push-to-talk: manual activity bounds one turn, so turnComplete marks the final transcript.
-// SMART mode is Gemini's counterpart of Scribe's no_verbatim: it drops fillers and self-corrections.
-char *gemini_setup(Config *c) {
-    json_object *languages = json_object_new_array(), *vocabulary = json_object_new_array();
+// SMART mode is Gemini's counterpart of Scribe's no_verbatim.
+char *gemini_request(const Config *c, const char *wav_base64) {
+    json_object *languages = json_object_new_array();
     json_object *language = json_object_object_get(c->json, "language");
     if (language) {
         json_object_array_add(languages, json_object_new_string(json_object_get_string(language)));
@@ -228,30 +225,19 @@ char *gemini_setup(Config *c) {
             json_object_array_add(languages, json_object_get(json_object_array_get_idx(secondary, i)));
     }
     json_object *terms = json_object_object_get(c->json, "keyterms");
-    for (size_t i = 0; i < json_object_array_length(terms); i++)
-        json_object_array_add(vocabulary, json_object_get(json_object_array_get_idx(terms, i)));
     json_object *transcription = json_object_new_object();
     json_object_object_add(transcription, "languageCodes", languages);
-    if (json_object_array_length(vocabulary)) json_object_object_add(transcription, "customVocabulary", vocabulary);
-    else json_object_put(vocabulary);
+    if (json_object_array_length(terms))
+        json_object_object_add(transcription, "customVocabulary", json_object_get(terms));
     if (c->fillers) json_object_object_add(transcription, "mode", json_object_new_string("SMART"));
-    json_object *modalities = json_object_new_array();
-    json_object_array_add(modalities, json_object_new_string("TEXT"));
-    json_object *generation = json_object_new_object();
-    json_object_object_add(generation, "responseModalities", modalities);
-    json_object *detection = json_object_new_object();
-    json_object_object_add(detection, "disabled", json_object_new_boolean(true));
-    json_object *input = json_object_new_object();
-    json_object_object_add(input, "automaticActivityDetection", detection);
-    json_object *setup = json_object_new_object();
-    json_object_object_add(setup, "model", json_object_new_string("models/gemini-transcribe-live-1"));
-    json_object_object_add(setup, "generationConfig", generation);
-    json_object_object_add(setup, "realtimeInputConfig", input);
-    json_object_object_add(setup, "inputAudioTranscription", transcription);
-    json_object *message = json_object_new_object();
-    json_object_object_add(message, "setup", setup);
-    char *result = strdup(json_object_to_json_string_ext(message, JSON_C_TO_STRING_PLAIN | JSON_C_TO_STRING_NOSLASHESCAPE));
-    json_object_put(message);
+    // Base64 needs no JSON escaping. Avoid copying the whole recording through json-c.
+    char *result = NULL;
+    int n = asprintf(&result,
+        "{\"contents\":[{\"parts\":[{\"inlineData\":{\"mimeType\":\"audio/wav\",\"data\":\"%s\"}}]}],"
+        "\"generationConfig\":{\"audioTranscriptionConfig\":%s}}",
+        wav_base64, json_object_to_json_string_ext(transcription, JSON_C_TO_STRING_PLAIN));
+    json_object_put(transcription);
+    if (n < 0) return NULL;
     return result;
 }
 // ECMAScript whitespace/line terminators used by String.trim and /\s/.

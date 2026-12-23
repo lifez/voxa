@@ -8,7 +8,15 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-#define AUDIO_LIMIT (16000 * 2 * 12)
+#define QUEUE_LIMIT (16000 * 2 * 12)
+// The daemon stops after 570 seconds. Leave room for the final microphone drain.
+#define RECORDING_BYTES (16000 * 2 * 571)
+#define WAV_HEADER 44
+#ifdef VOXA_TESTING
+#define UPLOAD_TIMEOUT_MS 2000L
+#else
+#define UPLOAD_TIMEOUT_MS 120000L
+#endif
 #define MESSAGE_LIMIT (1024 * 1024)
 #define FRAME 6400
 // Scribe commits on its own after about 36 seconds. Committing earlier, at a pause, keeps
@@ -17,20 +25,18 @@
 #define SEGMENT_MAX (16000 * 2 * 30)
 
 typedef struct {
-    Provider provider;
-    unsigned char audio[AUDIO_LIMIT];
     size_t audio_len, total;
     char incoming[MESSAGE_LIMIT + 1];
     size_t incoming_len;
     char *outgoing;
     size_t out_len, out_offset;
-    bool opened, ready, activity_started, commit_sent, commit_frame;
+    bool ready, commit_sent, commit_frame;
     double commit_time;
     unsigned pending_commits;
     size_t segment_len;
     double segment_level;
     char *transcript;
-    bool smart;
+    unsigned char audio[];
 } Stream;
 
 static char *base64(const unsigned char *data, size_t n) {
@@ -48,11 +54,6 @@ static char *base64(const unsigned char *data, size_t n) {
     }
     out[p] = 0; return out;
 }
-static int queue_message(Stream *s, char *message, bool final) {
-    if (!message) return -1;
-    s->outgoing = message; s->out_len = strlen(message); s->out_offset = 0; s->commit_frame = final;
-    return 0;
-}
 static bool ends_segment(Stream *s) {
     int16_t samples[FRAME/2];
     memcpy(samples, s->audio, FRAME);
@@ -65,25 +66,23 @@ static bool ends_segment(Stream *s) {
     s->segment_len = 0; s->segment_level = 0;
     return true;
 }
-// Scribe commits with its last audio chunk; Gemini ends the turn with a separate activityEnd.
 static int queue_frame(Stream *s, size_t n, bool final) {
-    bool commit = final || (s->provider == PROVIDER_ELEVENLABS && ends_segment(s));
+    bool commit = final || ends_segment(s);
     char *encoded = base64(s->audio, n), *message = NULL;
     if (!encoded) return -1;
-    int len = s->provider == PROVIDER_GEMINI
-        ? asprintf(&message, "{\"realtimeInput\":{\"audio\":{\"data\":\"%s\",\"mimeType\":\"audio/pcm;rate=16000\"}}}", encoded)
-        : asprintf(&message, "{\"message_type\":\"input_audio_chunk\",\"audio_base_64\":\"%s\",\"sample_rate\":16000,\"commit\":%s}", encoded, commit ? "true" : "false");
+    int len = asprintf(&message, "{\"message_type\":\"input_audio_chunk\",\"audio_base_64\":\"%s\",\"sample_rate\":16000,\"commit\":%s}", encoded, commit ? "true" : "false");
     free(encoded);
     if (len < 0) return -1;
     memmove(s->audio, s->audio+n, s->audio_len-n); s->audio_len -= n;
     if (commit) s->pending_commits++;
-    return queue_message(s, message, final);
+    s->outgoing = message; s->out_len = (size_t)len; s->out_offset = 0; s->commit_frame = final;
+    return 0;
 }
-static int add_segment(Stream *s, json_object *value, bool replace) {
+static int add_segment(Stream *s, json_object *value) {
     if (!json_object_is_type(value, json_type_string) ||
         strlen(json_object_get_string(value)) != (size_t)json_object_get_string_len(value)) return -1;
     const char *segment = json_object_get_string(value);
-    const char *previous = replace || !s->transcript ? "" : s->transcript;
+    const char *previous = s->transcript ? s->transcript : "";
     bool space = *previous && *segment && !strchr(" \n", previous[strlen(previous)-1]) && !strchr(" \n", *segment);
     if (strlen(previous)+strlen(segment)+1 > MESSAGE_LIMIT) return -1;
     char *next = NULL;
@@ -97,34 +96,78 @@ static int handle_scribe(Stream *s, json_object *event, char **text) {
     if (!strcmp(name, "session_started")) s->ready = true;
     else if (!strcmp(name, "committed_transcript")) {
         json_object *value = json_object_object_get(event, "text");
-        if (!s->pending_commits || add_segment(s, value, false)) return -1;
+        if (!s->pending_commits || add_segment(s, value)) return -1;
         if (--s->pending_commits || !s->commit_sent) return 0;
         *text = strdup(s->transcript);
         return *text ? 1 : -1;
     } else if (strstr(name, "error")) return -1;
     return 0;
 }
-static int handle_gemini(Stream *s, json_object *event, char **text) {
-    if (json_object_object_get_ex(event, "setupComplete", NULL)) { s->ready = true; return 0; }
-    if (json_object_object_get_ex(event, "goAway", NULL)) return -1;
-    json_object *content = json_object_object_get(event, "serverContent"), *transcription, *value;
-    if (!json_object_is_type(content, json_type_object)) return 0;
-    if (json_object_object_get_ex(content, "inputTranscription", &transcription)) {
-        // A deletion by voice edit may leave text unset: the document is now empty.
-        if (!json_object_object_get_ex(transcription, "text", &value)) value = NULL;
-        json_object *empty = value ? NULL : json_object_new_string("");
-        // VERBATIM sends each finalized segment; SMART resends the whole edited text every time.
-        int failed = add_segment(s, value ? value : empty, s->smart);
-        if (empty) json_object_put(empty);
-        if (failed) return -1;
+static json_object *parse_response(Stream *s) {
+    struct json_tokener *tok = json_tokener_new();
+    if (!tok) return NULL;
+    json_tokener_set_flags(tok, JSON_TOKENER_STRICT | JSON_TOKENER_VALIDATE_UTF8);
+    json_object *event = json_tokener_parse_ex(tok, s->incoming, (int)s->incoming_len);
+    bool ok = json_tokener_get_error(tok) == json_tokener_success &&
+              json_tokener_get_parse_end(tok) == s->incoming_len;
+    json_tokener_free(tok);
+    s->incoming_len = 0;
+    if (!ok || !json_object_is_type(event, json_type_object)) {
+        json_object_put(event);
+        return NULL;
     }
-    bool done = json_object_get_boolean(json_object_object_get(content, "turnComplete")) ||
-        json_object_get_boolean(json_object_object_get(content, "generationComplete"));
-    if (!done || !s->commit_sent) return 0;
-    *text = strdup(s->transcript ? s->transcript : "");
-    if (!*text) return -1;
-    trim_whitespace(*text);
-    return 1;
+    return event;
+}
+static void little_endian32(unsigned char *out, size_t value) {
+    for (unsigned i = 0; i < 4; i++) out[i] = (unsigned char)(value >> (8*i));
+}
+static char *recording_request(const Config *config, Stream *s) {
+    // PCM, mono, 16000 Hz, 32000 bytes/sec, 2 bytes/sample, 16 bits.
+    static const unsigned char header[WAV_HEADER] =
+        "RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0"
+        "\x80\x3e\0\0\0\x7d\0\0\x02\0\x10\0data\0\0\0\0";
+    memcpy(s->audio, header, WAV_HEADER);
+    little_endian32(s->audio+4, 36+s->audio_len);
+    little_endian32(s->audio+40, s->audio_len);
+    char *encoded = base64(s->audio, WAV_HEADER+s->audio_len);
+    if (!encoded) return NULL;
+    char *request = gemini_request(config, encoded);
+    free(encoded);
+    return request;
+}
+static size_t collect_response(char *data, size_t size, size_t count, void *context) {
+    Stream *s = context;
+    size_t n = size * count;
+    if (n > MESSAGE_LIMIT-s->incoming_len) return 0;
+    memcpy(s->incoming+s->incoming_len, data, n);
+    s->incoming_len += n;
+    return n;
+}
+static char *gemini_transcript(json_object *response) {
+    json_object *candidates = json_object_object_get(response, "candidates");
+    if (!json_object_is_type(candidates, json_type_array)) return NULL;
+    json_object *candidate = json_object_array_get_idx(candidates, 0);
+    json_object *reason = json_object_object_get(candidate, "finishReason");
+    if (reason && (!json_object_is_type(reason, json_type_string) ||
+                   strcmp(json_object_get_string(reason), "STOP"))) return NULL;
+    json_object *content = json_object_object_get(candidate, "content");
+    json_object *parts = json_object_object_get(content, "parts");
+    if (!json_object_is_type(parts, json_type_array) || !json_object_array_length(parts)) return NULL;
+    size_t used = 0;
+    char *text = malloc(MESSAGE_LIMIT+1);
+    if (!text) return NULL;
+    for (size_t i = 0; i < json_object_array_length(parts); i++) {
+        json_object *value = json_object_object_get(json_object_array_get_idx(parts, i), "text");
+        if (!json_object_is_type(value, json_type_string)) { free(text); return NULL; }
+        size_t n = (size_t)json_object_get_string_len(value);
+        const char *part = json_object_get_string(value);
+        if (n > MESSAGE_LIMIT-used || memchr(part, 0, n)) { free(text); return NULL; }
+        memcpy(text+used, part, n);
+        used += n;
+    }
+    text[used] = 0;
+    trim_whitespace(text);
+    return text;
 }
 static int send_pending(CURL *curl, Stream *s) {
     if (!s->outgoing) return 0;
@@ -148,19 +191,12 @@ static int receive(CURL *curl, Stream *s, char **text) {
         if (code != CURLE_OK) return -1;
         if (meta->flags & CURLWS_CLOSE) return -1;
         if (meta->flags & (CURLWS_PING | CURLWS_PONG)) continue;
-        // Gemini delivers its JSON in binary frames.
         if (!(meta->flags & (CURLWS_TEXT | CURLWS_BINARY)) || s->incoming_len+n > MESSAGE_LIMIT) return -1;
         memcpy(s->incoming+s->incoming_len, data, n); s->incoming_len += n;
         if (meta->bytesleft || (meta->flags & CURLWS_CONT)) continue;
-        s->incoming[s->incoming_len] = 0;
-        struct json_tokener *tok = json_tokener_new();
-        if (!tok) return -1;
-        json_tokener_set_flags(tok, JSON_TOKENER_STRICT | JSON_TOKENER_VALIDATE_UTF8);
-        json_object *event = json_tokener_parse_ex(tok, s->incoming, (int)s->incoming_len);
-        bool ok = json_tokener_get_error(tok) == json_tokener_success;
-        json_tokener_free(tok); s->incoming_len = 0;
-        if (!ok || !json_object_is_type(event, json_type_object)) { if (event) json_object_put(event); return -1; }
-        int result = s->provider == PROVIDER_GEMINI ? handle_gemini(s, event, text) : handle_scribe(s, event, text);
+        json_object *event = parse_response(s);
+        if (!event) return -1;
+        int result = handle_scribe(s, event, text);
         json_object_put(event);
         if (result) return result;
     }
@@ -172,7 +208,10 @@ int session_run(int control, Config *config, const char *test_endpoint, bool pri
     pid_t mic = -1;
     CURL *curl = curl_easy_init();
     CURLM *multi = curl_multi_init();
-    Stream *stream = calloc(1, sizeof(*stream));
+    bool gemini = config->provider == PROVIDER_GEMINI;
+    size_t audio_limit = gemini ? RECORDING_BYTES : QUEUE_LIMIT;
+    size_t audio_offset = gemini ? WAV_HEADER : 0;
+    Stream *stream = calloc(1, sizeof(*stream)+audio_offset+audio_limit);
     struct curl_slist *headers = NULL;
     char *url = NULL, *text = NULL;
     const char *error = "session initialization failed";
@@ -180,15 +219,14 @@ int session_run(int control, Config *config, const char *test_endpoint, bool pri
     double started = now_ms(), stopped = 0, first_pcm = -1, ready_at = -1, drained_at = -1;
     curl_socket_t network = CURL_SOCKET_BAD;
     if (!curl || !multi || !stream) goto cleanup;
-    stream->provider = config->provider;
-    stream->smart = config->fillers;
     url = transcription_url(curl, config);
     if (!url) goto cleanup;
 #ifdef VOXA_TESTING
     if (test_endpoint) {
         char *local = NULL;
         const char *query = strchr(url, '?');
-        int n = asprintf(&local, "%s%s", test_endpoint, query ? query : "");
+        int n = gemini ? asprintf(&local, "http%s", test_endpoint+2)
+                       : asprintf(&local, "%s%s", test_endpoint, query ? query : "");
         if (n < 0) goto cleanup;
         free(url); url = local;
     }
@@ -196,29 +234,36 @@ int session_run(int control, Config *config, const char *test_endpoint, bool pri
     (void)test_endpoint;
 #endif
     char header[4120];
-    snprintf(header, sizeof(header), "%s: %s", config->provider == PROVIDER_GEMINI ? "x-goog-api-key" : "xi-api-key", config->key);
+    snprintf(header, sizeof(header), "%s: %s", gemini ? "x-goog-api-key" : "xi-api-key", config->key);
     headers = curl_slist_append(NULL, header);
     secure_clear(header, sizeof(header));
     if (!headers) goto cleanup;
     curl_easy_setopt(curl, CURLOPT_URL, url);
     curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
-    curl_easy_setopt(curl, CURLOPT_CONNECT_ONLY, 2L);
+    if (gemini) {
+        if (!curl_slist_append(headers, "Content-Type: application/json")) goto cleanup;
+        curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, collect_response);
+        curl_easy_setopt(curl, CURLOPT_WRITEDATA, stream);
+    } else curl_easy_setopt(curl, CURLOPT_CONNECT_ONLY, 2L);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, 8000L);
-    curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, 10000L);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, gemini ? UPLOAD_TIMEOUT_MS : 10000L);
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
     // No redirects, endpoint override or insecure TLS in the production binary.
-    if (curl_multi_add_handle(multi, curl) != CURLM_OK) goto cleanup;
-    added = true;
+    if (!gemini) {
+        if (curl_multi_add_handle(multi, curl) != CURLM_OK) goto cleanup;
+        added = true;
+    }
     mic = microphone_start(config->device, &micfd);
     if (mic < 0) { error = "cannot start microphone"; goto cleanup; }
+    if (gemini) ready_at = now_ms()-started;
     nonblock(control);
     fprintf(stderr, "[voxa-c] recording started\n");
     while (!quitting) {
         double now = now_ms();
-        if (!stream->ready && now-started >= 10000) { error = "transcription session timed out"; goto cleanup; }
-        if (stopping && now-stopped >= 25000) { error = "stop timed out"; goto cleanup; }
+        if (!gemini && !stream->ready && now-started >= 10000) { error = "transcription session timed out"; goto cleanup; }
+        if (!gemini && stopping && now-stopped >= 25000) { error = "stop timed out"; goto cleanup; }
         if (stream->commit_sent && now-stream->commit_time >= 15000) { error = "transcription commit timed out"; goto cleanup; }
         char command[16];
         ssize_t count = read(control, command, sizeof(command));
@@ -244,8 +289,11 @@ int session_run(int control, Config *config, const char *test_endpoint, bool pri
                     close(micfd); micfd = -1; drained = true; drained_at = now_ms(); break;
                 }
                 if (first_pcm < 0) first_pcm = now_ms()-started;
-                if (stream->audio_len+(size_t)n > AUDIO_LIMIT) { error = "audio queue exceeded 12 seconds"; goto cleanup; }
-                memcpy(stream->audio+stream->audio_len, data, (size_t)n);
+                if (stream->audio_len+(size_t)n > audio_limit) {
+                    error = gemini ? "recording too large" : "audio queue exceeded 12 seconds";
+                    goto cleanup;
+                }
+                memcpy(stream->audio+audio_offset+stream->audio_len, data, (size_t)n);
                 stream->audio_len += (size_t)n; stream->total += (size_t)n;
             }
         }
@@ -254,12 +302,34 @@ int session_run(int control, Config *config, const char *test_endpoint, bool pri
             if (mic > 0) kill(mic, SIGKILL);
             drained = true; drained_at = now_ms();
         }
-        if (!connected) {
+        if (gemini && drained && !added) {
+            if (!stream->audio_len || stream->audio_len % 2) { error = "no or invalid microphone PCM"; goto cleanup; }
+            stream->commit_time = now_ms();
+            stream->outgoing = recording_request(config, stream);
+            if (!stream->outgoing || curl_easy_setopt(curl, CURLOPT_POSTFIELDS, stream->outgoing) != CURLE_OK ||
+                curl_multi_add_handle(multi, curl) != CURLM_OK) goto cleanup;
+            added = true;
+            continue; // Check for cancellation during encoding before starting the upload.
+        }
+        if (added && !connected) {
             int running = 0, remaining;
             if (curl_multi_perform(multi, &running) != CURLM_OK) goto cleanup;
             CURLMsg *msg;
             while ((msg = curl_multi_info_read(multi, &remaining))) {
                 if (msg->msg == CURLMSG_DONE) {
+                    if (gemini) {
+                        long status = 0;
+                        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
+                        if (msg->data.result != CURLE_OK || status != 200) {
+                            error = msg->data.result == CURLE_OPERATION_TIMEDOUT ? "transcription upload timed out" : "Gemini transcription failed";
+                            goto cleanup;
+                        }
+                        json_object *response = parse_response(stream);
+                        if (response) text = gemini_transcript(response);
+                        json_object_put(response);
+                        if (!text) { error = "invalid Gemini transcription response"; goto cleanup; }
+                        break;
+                    }
                     if (msg->data.result != CURLE_OK) { error = "WebSocket connection failed"; goto cleanup; }
                     connected = true;
                     curl_easy_getinfo(curl, CURLINFO_ACTIVESOCKET, &network);
@@ -270,41 +340,32 @@ int session_run(int control, Config *config, const char *test_endpoint, bool pri
             int received = receive(curl, stream, &text);
             if (received < 0) { error = "transcription service disconnected or sent an invalid/error response"; goto cleanup; }
             if (stream->ready && ready_at < 0) ready_at = now_ms()-started;
-            if (received == 1) {
-                double transcript_at = now_ms();
-                if (config->fillers) remove_fillers(text);
-                format_transcript(text, config->punctuation);
-                if (!transcript_blank(text)) {
-                    if (print_only) puts(text);
-                    else {
-                        if (insert_text(text)) { error = "text insertion failed"; goto cleanup; }
-                        fprintf(stderr, "[voxa-c] inserted %zu UTF-8 bytes\n", strlen(text));
-                        if (config->compare && comparison_append(config, text, ready_at, transcript_at-stopped, stream->total))
-                            fprintf(stderr, "[voxa-c] cannot save comparison\n");
-                    }
-                } else fprintf(stderr, "[voxa-c] empty transcript; nothing pasted\n");
-                fprintf(stderr, "[voxa-c] timing first_pcm_ms=%.2f session_ready_ms=%.2f drain_ms=%.2f commit_to_transcript_ms=%.2f stop_to_transcript_ms=%.2f typing_ms=%.2f stop_to_done_ms=%.2f audio_bytes=%zu\n",
-                        first_pcm, ready_at, drained_at-stopped, transcript_at-stream->commit_time,
-                        transcript_at-stopped, now_ms()-transcript_at, now_ms()-stopped, stream->total);
-                result = transcript_blank(text) ? 2 : 0; goto cleanup;
-            }
-            bool gemini = stream->provider == PROVIDER_GEMINI;
-            if (!stream->opened && !stream->outgoing) {
-                stream->opened = true;
-                if (gemini && queue_message(stream, gemini_setup(config), false)) goto cleanup;
-            }
-            if (gemini && stream->ready && !stream->activity_started && !stream->outgoing) {
-                stream->activity_started = true;
-                if (queue_message(stream, strdup("{\"realtimeInput\":{\"activityStart\":{}}}"), false)) goto cleanup;
-            }
+        }
+        if (text) {
+            double transcript_at = now_ms();
+            if (config->fillers) remove_fillers(text);
+            format_transcript(text, config->punctuation);
+            if (!transcript_blank(text)) {
+                if (print_only) puts(text);
+                else {
+                    if (insert_text(text)) { error = "text insertion failed"; goto cleanup; }
+                    fprintf(stderr, "[voxa-c] inserted %zu UTF-8 bytes\n", strlen(text));
+                    if (config->compare && comparison_append(config, text, ready_at, transcript_at-stopped, stream->total))
+                        fprintf(stderr, "[voxa-c] cannot save comparison\n");
+                }
+            } else fprintf(stderr, "[voxa-c] empty transcript; nothing pasted\n");
+            fprintf(stderr, "[voxa-c] timing first_pcm_ms=%.2f session_ready_ms=%.2f drain_ms=%.2f commit_to_transcript_ms=%.2f stop_to_transcript_ms=%.2f typing_ms=%.2f stop_to_done_ms=%.2f audio_bytes=%zu\n",
+                    first_pcm, ready_at, drained_at-stopped, transcript_at-stream->commit_time,
+                    transcript_at-stopped, now_ms()-transcript_at, now_ms()-stopped, stream->total);
+            result = transcript_blank(text) ? 2 : 0; goto cleanup;
+        }
+        if (connected) {
             if (stream->ready && !stream->outgoing && !stream->commit_sent) {
                 if (stream->audio_len >= FRAME*2) {
                     if (queue_frame(stream, FRAME, false)) goto cleanup;
                 } else if (stopping && drained) {
-                    if (!stream->total || stream->audio_len % 2 || (!gemini && !stream->audio_len)) { error = "no or invalid microphone PCM"; goto cleanup; }
-                    if (gemini && !stream->audio_len) {
-                        if (queue_message(stream, strdup("{\"realtimeInput\":{\"activityEnd\":{}}}"), true)) goto cleanup;
-                    } else if (queue_frame(stream, stream->audio_len, !gemini)) goto cleanup;
+                    if (!stream->audio_len || stream->audio_len % 2) { error = "no or invalid microphone PCM"; goto cleanup; }
+                    if (queue_frame(stream, stream->audio_len, true)) goto cleanup;
                 }
             }
             if (send_pending(curl, stream)) { error = "WebSocket send failed"; goto cleanup; }
@@ -326,7 +387,7 @@ int session_run(int control, Config *config, const char *test_endpoint, bool pri
 cleanup:
     microphone_cleanup(mic, micfd);
     // A late failure must not lose the segments already transcribed.
-    if (result == 1 && !abandoned && !text && stream && stream->transcript) {
+    if (!gemini && result == 1 && !abandoned && !text && stream && stream->transcript) {
         text = stream->transcript; stream->transcript = NULL;
         if (config->fillers) remove_fillers(text);
         format_transcript(text, config->punctuation);

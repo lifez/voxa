@@ -19,9 +19,9 @@ int main(void) {
     char *url = curl ? transcription_url(curl, &config) : NULL;
     if (url) puts(url);
     if (url && config.provider == PROVIDER_GEMINI) {
-        char *setup = gemini_setup(&config);
-        if (setup) puts(setup); else { free(url); url = NULL; }
-        free(setup);
+        char *request = gemini_request(&config, "UklGRiYAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YQIAAAAAAA==");
+        if (request) puts(request); else { free(url); url = NULL; }
+        free(request);
     }
     int result = url ? 0 : 1;
     free(url);

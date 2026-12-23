@@ -1,6 +1,6 @@
 # Voxa for iPhone (experimental)
 
-An app that holds the settings, and a custom keyboard that records, streams to ElevenLabs or Gemini, and inserts the transcript. Requires iOS 18, Xcode and XcodeGen (`brew install xcodegen`).
+An app that holds the settings, and a custom keyboard that records and inserts the transcript. ElevenLabs streams during recording. Gemini Transcribe 1 receives one WAV upload when you confirm or reach the recording limit. Requires iOS 18, Xcode and XcodeGen (`brew install xcodegen`).
 
 ## Install on an iPhone
 
@@ -18,7 +18,7 @@ An app that holds the settings, and a custom keyboard that records, streams to E
 5. In Settings → General → Keyboard → Keyboards, add **Voxa**, then open it and turn on **Allow Full Access**.
 6. In any text field, hold the globe key and pick Voxa.
 
-Typing works without Full Access; dictation does not. Recordings stop and transcribe automatically after nine and a half minutes, because Gemini sessions end at ten. Hiding the keyboard cancels the recording.
+Typing works without Full Access; dictation does not. Recordings stop and transcribe automatically after nine and a half minutes. Hiding the keyboard cancels the recording.
 
 ## How recording works
 

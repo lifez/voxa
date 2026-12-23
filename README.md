@@ -2,7 +2,7 @@
 
 Voice dictation for **Omarchy and macOS**, powered by a native **C daemon and CLI**. Start recording with a shortcut, speak, then stop to insert text into the focused app.
 
-Requires an internet connection and an API key for one of two speech providers: **ElevenLabs** (Scribe v2 Realtime, needs Speech to Text access) or **Google Gemini** (Gemini Transcribe Live 1). Audio is streamed to the selected provider; transcription is not offline. No Node.js or npm is required.
+Requires an internet connection and an API key for one of two speech providers: **ElevenLabs** (Scribe v2 Realtime, needs Speech to Text access) or **Google Gemini** (Gemini Transcribe 1). ElevenLabs receives audio as you speak. With Gemini, Voxa holds audio in memory and uploads it once when recording stops. Cancelling before that discards the audio without uploading it. No Node.js or npm is required.
 
 | Platform | Hold to record | Toggle recording | Cancel recording | Text insertion |
 |---|---|---|---|---|
@@ -77,7 +77,7 @@ Use `voxa settings` or edit `${XDG_CONFIG_HOME:-~/.config}/voxa/config.json` ([e
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `provider` | `"elevenlabs"` | Speech provider: `"elevenlabs"` (Scribe v2 Realtime) or `"gemini"` (`gemini-transcribe-live-1`). Switch with **1) Provider and API key** in `voxa settings` or **Speech Provider** in the macOS menu |
+| `provider` | `"elevenlabs"` | Speech provider: `"elevenlabs"` (Scribe v2 Realtime) or `"gemini"` (`gemini-transcribe-1`). Switch with **1) Provider and API key** in `voxa settings` or **Speech Provider** in the macOS menu |
 | `language` | `"th"` | Primary language; `null` for automatic detection |
 | `secondaryLanguages` | `["en"]` | Additional languages; use `[]` with auto detection |
 | `audioDevice` | `"default"` | PipeWire source name/ID from `wpctl status`; macOS supports only `default` |
@@ -112,7 +112,7 @@ Transcripts and corrections stay on the device: `comparisons.jsonl` and `compari
 - Data retention depends on your ElevenLabs account policy or Gemini API terms (on Gemini's free tier, Google may use inputs to improve its products).
 - Omarchy uses a native Wayland virtual keyboard without reading/writing the clipboard. Each transcript gets one keymap using only physical writing-key codes, avoiding modifier/function-key collisions. Up to 384 distinct characters per transcript; larger alphabets are rejected before typing.
 - macOS snapshots readable clipboard types, pastes, then restores after 250 ms unless another copy changed it. Restoration is best-effort; slow apps may miss the paste and clipboard history tools may retain the temporary transcript.
-- Recordings are limited to **nine and a half minutes**, because Gemini sessions end at ten; at the limit, recording stops and is transcribed. If the service fails midway, the text transcribed so far is inserted. Linux insertion allows two seconds plus 6 ms per character, capped at 122 seconds; macOS allows two seconds. Focus is not restored automatically.
+- Recordings are limited to **nine and a half minutes**. At the limit, recording stops and is transcribed. Only ElevenLabs can return partial text if the connection fails. Linux insertion allows two seconds plus 6 ms per character, capped at 122 seconds; macOS allows two seconds. Focus is not restored automatically.
 - Offline integration tests use mocks. They do not prove real ElevenLabs or Gemini transcription quality or compatibility with every target app.
 
 ## Troubleshooting

@@ -114,14 +114,91 @@ final class SessionTests: XCTestCase {
         XCTAssertEqual(error as? TranscriptionError, .rejected)
     }
 
-    func testGeminiSmartKeepsLatestText() async throws {
-        let text = try await gemini(removeFillers: true, segments: ["Jitta", "Jitta สวัสดี hello."]).get()
-        XCTAssertEqual(text, "Jitta สวัสดี hello")
+    func testGeminiUsesHTTPOnLocalTestServer() {
+        let request = TranscriptionSession.request(settings: VoxaSettings(provider: .gemini), apiKey: "test",
+                                                   endpoint: URL(string: "ws://127.0.0.1:8765"))
+        XCTAssertEqual(request.url?.absoluteString, "http://127.0.0.1:8765/v1beta/models/gemini-transcribe-1:generateContent")
     }
 
-    func testGeminiVerbatimJoinsSegments() async throws {
-        let text = try await gemini(removeFillers: false, segments: ["สวัสดี", "hello."]).get()
-        XCTAssertEqual(text, "สวัสดี hello")
+    func testGeminiUploadsOneWAVOnFinish() async throws {
+        var settings = VoxaSettings(provider: .gemini)
+        settings.keyterms = ["N+1", "จิตตะ"]
+        let client = geminiClient()
+        let finished = expectation(description: "transcribed")
+        let session = TranscriptionSession(settings: settings, apiKey: "secret", client: client) { text, error in
+            XCTAssertNil(error)
+            XCTAssertEqual(text, "สวัสดี hello")
+            finished.fulfill()
+        }
+        session.start()
+        session.append(Data([0x01, 0x02]))
+        session.append(Data(repeating: 0xfe, count: 50_000))
+        let pending = await client.allTasks
+        XCTAssertTrue(pending.isEmpty)
+        XCTAssertEqual(session.readyAfter, 0)
+        session.finish()
+        session.finish()
+        session.append(Data([0, 0]))
+        await fulfillment(of: [finished], timeout: 5)
+    }
+
+    func testGeminiVerbatimOmitsOptionalSettings() async {
+        let settings = VoxaSettings(provider: .gemini, secondaryLanguage: nil, removeFillers: false)
+        let finished = expectation(description: "verbatim")
+        let session = TranscriptionSession(settings: settings, apiKey: "verbatim", client: geminiClient()) { text, error in
+            XCTAssertNil(error)
+            XCTAssertEqual(text, "เอ่อ สวัสดี hello")
+            finished.fulfill()
+        }
+        session.start()
+        session.append(Data(count: 2))
+        session.finish()
+        await fulfillment(of: [finished], timeout: 5)
+    }
+
+    func testGeminiRejectsHTTPFailureAndMissingTranscript() async {
+        for key in ["rejected", "missing", "truncated"] {
+            let finished = expectation(description: key)
+            let session = TranscriptionSession(settings: VoxaSettings(provider: .gemini), apiKey: key, client: geminiClient()) { text, error in
+                XCTAssertEqual(text, "")
+                XCTAssertEqual(error as? TranscriptionError, .rejected)
+                finished.fulfill()
+            }
+            session.start()
+            session.append(Data(count: 2))
+            session.finish()
+            await fulfillment(of: [finished], timeout: 5)
+        }
+    }
+
+    func testGeminiBoundsRecordingAtNineAndAHalfMinutes() {
+        let session = TranscriptionSession(settings: VoxaSettings(provider: .gemini), apiKey: "", client: geminiClient()) { _, _ in
+            XCTFail("Cancelled transcription completed")
+        }
+        session.start()
+        let second = Data(count: 32_000)
+        session.append(Data(count: 2))
+        for _ in 0...570 { session.append(second) }
+        XCTAssertEqual(session.recordedBytes, 570 * 32_000)
+        session.cancel()
+    }
+
+    func testGeminiEmptyAndCancelledRecordingsDoNotUpload() {
+        let settings = VoxaSettings(provider: .gemini)
+        var errors: [TranscriptionError] = []
+        let empty = TranscriptionSession(settings: settings, apiKey: "", client: geminiClient()) { _, error in
+            if let error = error as? TranscriptionError { errors.append(error) }
+        }
+        empty.start()
+        empty.finish()
+        XCTAssertEqual(errors, [.noAudio])
+        let cancelled = TranscriptionSession(settings: settings, apiKey: "", client: geminiClient()) { _, _ in
+            XCTFail("Cancelled transcription completed")
+        }
+        cancelled.start()
+        cancelled.append(Data(count: 2))
+        cancelled.cancel()
+        cancelled.finish()
     }
 
     func testServiceErrorFails() async throws {
@@ -144,16 +221,10 @@ final class SessionTests: XCTestCase {
         XCTAssertTrue(TranscriptionSession.request(settings: settings, apiKey: "k").url!.absoluteString.contains("keyterms=N%2B1"))
     }
 
-    private func gemini(removeFillers: Bool, segments: [String]) async throws -> Result<String, Error> {
-        let server = try await MockServer { event in
-            if event["setup"] != nil { return [["setupComplete": [String: Any]()]] }
-            guard (event["realtimeInput"] as? [String: Any])?["activityEnd"] != nil else { return [] }
-            return segments.map { ["serverContent": ["inputTranscription": ["text": $0]]] } + [["serverContent": ["turnComplete": true]]]
-        }
-        var settings = VoxaSettings()
-        settings.provider = .gemini
-        settings.removeFillers = removeFillers
-        return await transcribe(settings, audio: Data(count: 9_000), server: server)
+    private func geminiClient() -> URLSession {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [GeminiProtocol.self]
+        return URLSession(configuration: configuration)
     }
 
     private func transcribe(_ settings: VoxaSettings, audio: Data, server: MockServer) async -> Result<String, Error> {
@@ -172,6 +243,69 @@ final class SessionTests: XCTestCase {
         }
         _ = session
         return result
+    }
+}
+
+private final class GeminiProtocol: URLProtocol {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+
+    override func startLoading() {
+        XCTAssertEqual(request.url?.absoluteString, "https://generativelanguage.googleapis.com/v1beta/models/gemini-transcribe-1:generateContent")
+        XCTAssertEqual(request.httpMethod, "POST")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Content-Type"), "application/json")
+        let key = request.value(forHTTPHeaderField: "x-goog-api-key")
+        do {
+            var body = request.httpBody ?? Data()
+            if let stream = request.httpBodyStream {
+                stream.open()
+                defer { stream.close() }
+                var buffer = [UInt8](repeating: 0, count: 8192)
+                while true {
+                    let count = stream.read(&buffer, maxLength: buffer.count)
+                    guard count > 0 else { break }
+                    body.append(contentsOf: buffer.prefix(count))
+                }
+            }
+            let json = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+            let generation = try XCTUnwrap(json["generationConfig"] as? [String: Any])
+            let config = try XCTUnwrap(generation["audioTranscriptionConfig"] as? [String: Any])
+            switch key {
+            case "secret":
+                XCTAssertEqual(config["languageCodes"] as? [String], ["th", "en"])
+                XCTAssertEqual(config["mode"] as? String, "SMART")
+                XCTAssertEqual(config["customVocabulary"] as? [String], ["N+1", "จิตตะ"])
+                let contents = try XCTUnwrap(json["contents"] as? [[String: Any]])
+                let parts = try XCTUnwrap(contents.first?["parts"] as? [[String: Any]])
+                let inline = try XCTUnwrap(parts.first?["inlineData"] as? [String: String])
+                XCTAssertEqual(inline["mimeType"], "audio/wav")
+                let wav = try XCTUnwrap(Data(base64Encoded: inline["data"] ?? ""))
+                var expected = Data("RIFF".utf8)
+                expected.append(contentsOf: [0x76, 0xc3, 0, 0])
+                expected.append(contentsOf: "WAVEfmt ".utf8)
+                expected.append(contentsOf: [16, 0, 0, 0, 1, 0, 1, 0, 0x80, 0x3e, 0, 0, 0, 0x7d, 0, 0, 2, 0, 16, 0])
+                expected.append(contentsOf: "data".utf8)
+                expected.append(contentsOf: [0x52, 0xc3, 0, 0, 1, 2])
+                expected.append(Data(repeating: 0xfe, count: 50_000))
+                XCTAssertEqual(wav, expected)
+            case "verbatim":
+                XCTAssertEqual(config["languageCodes"] as? [String], ["th"])
+                XCTAssertNil(config["customVocabulary"])
+                XCTAssertNil(config["mode"])
+            case "rejected", "missing", "truncated": break
+            default: XCTFail("Unexpected upload")
+            }
+        } catch {
+            XCTFail(String(describing: error))
+        }
+        let response = HTTPURLResponse(url: request.url!, statusCode: key == "rejected" ? 403 : 200, httpVersion: nil, headerFields: nil)!
+        let result = key == "missing" ? "{}" :
+            key == "truncated" ? #"{"candidates":[{"finishReason":"MAX_TOKENS","content":{"parts":[{"text":"partial"}]}}]}"# :
+            #"{"candidates":[{"content":{"parts":[{"text":"เอ่อ สวัสดี "},{"text":"hello."}]}},{"content":{"parts":[{"text":"ignored"}]}}]}"#
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(result.utf8))
+        client?.urlProtocolDidFinishLoading(self)
     }
 }
 

@@ -8,14 +8,10 @@ final class KeyboardViewController: UIInputViewController {
     private typealias Key = (view: UIView, width: CGFloat)
     private enum Shift { case off, once, locked }
 
-    /// Gemini closes transcription sessions at 10 minutes; leave time for the last words.
-    private static let recordingLimit = 570 * TranscriptionSession.bytesPerSecond
-
     private let capture = WebAudioCapture()
     private let bar = DictationBar()
     private let rows = UIStackView()
     private var session: TranscriptionSession?
-    private var recordedBytes = 0
     private var stopped = Date()
     private var comparedProvider: Provider?
     private var layer = Layer.letters
@@ -84,7 +80,6 @@ final class KeyboardViewController: UIInputViewController {
         #if DEBUG
         endpoint = UserDefaults(suiteName: appGroup)?.string(forKey: "testEndpoint").flatMap(URL.init)
         #endif
-        recordedBytes = 0
         let session = TranscriptionSession(settings: settings, apiKey: key, endpoint: endpoint) { [weak self] text, error in
             self?.transcribed(text, error: error)
         }
@@ -98,10 +93,9 @@ final class KeyboardViewController: UIInputViewController {
 
     private func record(_ data: Data, level: Float) {
         guard let session else { return }
-        recordedBytes += data.count
         session.append(data)
         bar.add(level: level)
-        if recordedBytes >= Self.recordingLimit, bar.state == .recording { finishDictation() }
+        if session.recordedBytes >= TranscriptionSession.recordingLimit, bar.state == .recording { finishDictation() }
     }
 
     private func finishDictation() {
@@ -126,7 +120,7 @@ final class KeyboardViewController: UIInputViewController {
         let dictation = Dictation(
             id: UUID().uuidString, date: Date().timeIntervalSince1970, provider: comparedProvider, text: text,
             ready: session.readyAfter, wait: Date().timeIntervalSince(stopped),
-            audio: Double(recordedBytes) / Double(TranscriptionSession.bytesPerSecond))
+            audio: Double(session.recordedBytes) / Double(TranscriptionSession.bytesPerSecond))
         do { try ComparisonFiles(directory: Comparison.directory).append(dictation) }
         catch { log.error("comparison: \(error.localizedDescription, privacy: .public)") }
     }

@@ -1,6 +1,7 @@
 """Offline regression tests. Python standard library only; no real audio/API/desktop."""
 import base64
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -17,6 +18,7 @@ import tempfile
 import threading
 import time
 import unittest
+import wave
 
 ROOT = Path(__file__).resolve().parent
 BINARY = ROOT / "voxa-test"
@@ -123,32 +125,23 @@ class Fixture:
         self.env.pop("HYPRLAND_INSTANCE_SIGNATURE", None)
         self.env.update(extra_env or {})
         self.text = text
-        self.chunks, self.keys, self.errors, self.requests, self.setups = [], [], [], [], []
+        self.chunks, self.keys, self.errors, self.requests, self.uploads = [], [], [], [], []
         self.clients = set()
         fixture = self
 
-        # Gemini Live: setup, then setupComplete; transcripts follow activityEnd, in binary frames.
-        def gemini_session(sock):
-            opcode, raw = read_frame(sock)
-            fixture.setups.append(json.loads(raw))
+        def gemini_upload(sock, headers):
+            if headers.get("expect") == "100-continue":
+                sock.sendall(b"HTTP/1.1 100 Continue\r\n\r\n")
+            body = json.loads(exact(sock, int(headers["content-length"])))
+            fixture.uploads.append(body)
+            if no_response:
+                sock.recv(1)
+                return
             time.sleep(delay)
-            send_frame(sock, '{"setupComplete":{}}', opcode=2)
-            while True:
-                opcode, raw = read_frame(sock)
-                if opcode == 8:
-                    return
-                if opcode != 1:
-                    continue
-                event = json.loads(raw)["realtimeInput"]
-                fixture.chunks.append(event)
-                if "activityEnd" not in event or no_response:
-                    continue
-                send_frame(sock, json.dumps({"serverContent": {"interimInputTranscription": {"text": "MUST_NOT_TYPE"}}}), opcode=2)
-                for segment in gemini_segments:
-                    message = json.dumps({"serverContent": {"inputTranscription": {"text": segment, "languageCode": "th"}}}, ensure_ascii=False).encode()
-                    send_frame(sock, message[:10], opcode=2, final=False)
-                    send_frame(sock, message[10:], opcode=0)
-                send_frame(sock, '{"serverContent":{"turnComplete":true}}', opcode=2)
+            parts = [{"text": segment} for segment in gemini_segments]
+            response = json.dumps({"candidates": [{"content": {"parts": parts}}]}, ensure_ascii=False).encode()
+            sock.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                         + f"Content-Length: {len(response)}\r\n\r\n".encode() + response)
 
         class Handler(socketserver.BaseRequestHandler):
             def handle(self):
@@ -169,13 +162,15 @@ class Fixture:
                     if http_error:
                         sock.sendall(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                         return
+                    if gemini:
+                        case.assertTrue(request.startswith(b"POST "))
+                        case.assertEqual(headers["content-type"].split(";")[0], "application/json")
+                        return gemini_upload(sock, headers)
                     accept = base64.b64encode(hashlib.sha1((headers["sec-websocket-key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest())
                     sock.sendall(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + accept + b"\r\n\r\n")
                     if error:
                         send_frame(sock, '{"message_type":"authentication_error","message":"test-key-1 MUST_NOT_LOG"}')
                         return
-                    if gemini:
-                        return gemini_session(sock)
                     time.sleep(delay)
                     send_frame(sock, '{"message_type":"session_started"}')
                     segments, uncommitted = iter(scribe_segments or []), 0
@@ -396,7 +391,7 @@ class NativeTests(unittest.TestCase):
             "เอ่อ": "",
             "อ่านหนังสือ เอ่อล้น Uhura humid": "อ่านหนังสือ เอ่อล้น Uhura humid",
         }
-        f = Fixture(self)
+        f = Fixture(self, config={"stopPunctuation": True})
         for text, expected in cases.items():
             with self.subTest(text=text):
                 f.text = text
@@ -485,7 +480,8 @@ class NativeTests(unittest.TestCase):
         for config in [{}, {"provider": "gemini"}]:
             f = Fixture(self, config=config, no_response=True, gemini_segments=[], extra_env={"GEMINI_API_KEY": "gem-key"})
             f.dictation()
-            self.assertIn("transcription commit timed out", f.logs())
+            phase = "upload" if config.get("provider") == "gemini" else "commit"
+            self.assertIn(f"transcription {phase} timed out", f.logs())
             self.assertFalse((f.dir / "text").exists())
 
     def test_hung_osd(self):
@@ -591,49 +587,58 @@ class NativeTests(unittest.TestCase):
         self.assertEqual(f.keys, ["new-key-1"])
         self.assertEqual((f.dir / "text").read_text(), "สวัสดี hello.")
 
-    def test_gemini_verbatim_streaming_and_rotation(self):
+    def test_gemini_wav_upload_and_rotation(self):
         f = Fixture(self, config={"provider": "gemini", "removeFillers": False}, delay=.3,
-                    gemini_segments=["สวัสดี", "hello."],
+                    gemini_segments=["สวัสดี ", "hello."],
                     extra_env={"ELEVENLABS_API_KEY": "", "GEMINI_API_KEY": "gem-key-1,gem-key-2"})
         for _ in range(2):
             f.dictation()
             self.assertEqual((f.dir / "text").read_text(), "สวัสดี hello")
         self.assertEqual(f.keys, ["gem-key-1", "gem-key-2"])
         self.assertEqual(f.requests, ["/", "/"])
-        setup = f.setups[0]["setup"]
-        self.assertEqual(setup["model"], "models/gemini-transcribe-live-1")
-        self.assertEqual(setup["generationConfig"], {"responseModalities": ["TEXT"]})
-        self.assertEqual(setup["realtimeInputConfig"], {"automaticActivityDetection": {"disabled": True}})
-        self.assertEqual(setup["inputAudioTranscription"], {"languageCodes": ["th", "en"]})
-        turns = [[]]
-        for chunk in f.chunks:
-            turns[-1].append(chunk)
-            if "activityEnd" in chunk:
-                turns.append([])
-        self.assertEqual(turns[-1], [])
-        for turn in turns[:-1]:
-            self.assertEqual(turn[0], {"activityStart": {}})
-            self.assertEqual(turn[-1], {"activityEnd": {}})
-            self.assertGreater(len(turn), 2)
-            for chunk in turn[1:-1]:
-                self.assertEqual(chunk["audio"]["mimeType"], "audio/pcm;rate=16000")
-                pcm = base64.b64decode(chunk["audio"]["data"])
-                self.assertTrue(pcm and len(pcm) % 2 == 0 and set(pcm) == {1})
+        self.assertEqual(len(f.uploads), 2)
+        for upload in f.uploads:
+            self.assertEqual(upload["generationConfig"]["audioTranscriptionConfig"], {"languageCodes": ["th", "en"]})
+            audio = upload["contents"][0]["parts"][0]["inlineData"]
+            self.assertEqual(audio["mimeType"], "audio/wav")
+            with wave.open(io.BytesIO(base64.b64decode(audio["data"], validate=True))) as wav:
+                self.assertEqual((wav.getnchannels(), wav.getframerate(), wav.getsampwidth()), (1, 16000, 2))
+                pcm = wav.readframes(wav.getnframes())
+                self.assertEqual(len(pcm), wav.getnframes() * 2)
+                self.assertEqual(set(pcm), {1})
         until(lambda: len(f.states()) == 6)
         self.assertEqual(f.states(), ["recording", "committing", "done"] * 2)
         self.assertNotRegex(f.logs(), "gem-key|สวัสดี|hello")
 
-    def test_gemini_smart_mode_replaces_transcript(self):
+    def test_cancel_gemini_does_not_upload(self):
+        f = Fixture(self, config={"provider": "gemini"}, extra_env={"GEMINI_API_KEY": "gem-key"})
+        f.command("start")
+        until(lambda: (f.dir / "mic").exists())
+        f.command("cancel")
+        until(lambda: f.command("status") == "idle")
+        self.assertEqual(f.requests, [])
+        self.assertFalse((f.dir / "text").exists())
+
+    def test_gemini_smart_mode_and_vocabulary(self):
         f = Fixture(self, config={"provider": "gemini", "keyterms": ["Jitta", "สวัสดี"], "language": None, "secondaryLanguages": []},
-                    gemini_segments=["Jitta", "Jitta สวัสดี hello."],
+                    gemini_segments=["Jitta สวัสดี hello."],
                     extra_env={"GEMINI_API_KEY": "gem-key"})
         f.dictation()
         self.assertEqual((f.dir / "text").read_text(), "Jitta สวัสดี hello")
-        self.assertEqual(f.setups[0]["setup"]["inputAudioTranscription"],
+        self.assertEqual(f.uploads[0]["generationConfig"]["audioTranscriptionConfig"],
                          {"languageCodes": [], "customVocabulary": ["Jitta", "สวัสดี"], "mode": "SMART"})
 
-    def test_gemini_empty_turn_and_missing_key(self):
-        f = Fixture(self, config={"provider": "gemini"}, gemini_segments=[], extra_env={"GEMINI_API_KEY": "gem-key"})
+    def test_gemini_rejects_invalid_response_and_http_failure(self):
+        for http_error in (False, True):
+            f = Fixture(self, config={"provider": "gemini"}, http_error=http_error,
+                        gemini_segments=[], extra_env={"GEMINI_API_KEY": "gem-key"})
+            f.dictation()
+            self.assertIn("session failed", f.logs())
+            self.assertNotIn("gem-key", f.logs())
+            self.assertFalse((f.dir / "text").exists())
+
+    def test_gemini_empty_transcript_and_missing_key(self):
+        f = Fixture(self, config={"provider": "gemini"}, gemini_segments=[""], extra_env={"GEMINI_API_KEY": "gem-key"})
         f.dictation()
         self.assertFalse((f.dir / "text").exists())
         self.assertIn("empty transcript", f.logs())
