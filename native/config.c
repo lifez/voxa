@@ -1,5 +1,8 @@
 #include "voxa.h"
 #include <ctype.h>
+#include <fcntl.h>
+#include <time.h>
+#include <unistd.h>
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -71,6 +74,40 @@ int config_load(Config *c, unsigned key_index) {
     if (config_key(c, key_index)) { config_free(c); return -1; }
     return 0;
 }
+int config_load_recording(Config *c, unsigned recording) {
+    if (config_read(c)) return -1;
+    if (c->compare) {
+        c->provider = recording % 2 ? PROVIDER_GEMINI : PROVIDER_ELEVENLABS;
+        recording /= 2;
+    }
+    if (config_key(c, recording)) { config_free(c); return -1; }
+    return 0;
+}
+// One line per dictation; shared/Comparison.swift reads it.
+int comparison_append(const Config *c, const char *text, double ready_ms, double wait_ms, size_t audio_bytes) {
+    char path[4096], id[64];
+    if (config_path(path, sizeof(path), "comparisons.jsonl")) return -1;
+    struct timespec now;
+    clock_gettime(CLOCK_REALTIME, &now);
+    snprintf(id, sizeof(id), "%lld-%ld-%d", (long long)now.tv_sec, now.tv_nsec, (int)getpid());
+    json_object *entry = json_object_new_object();
+    json_object_object_add(entry, "id", json_object_new_string(id));
+    json_object_object_add(entry, "date", json_object_new_double((double)now.tv_sec));
+    json_object_object_add(entry, "provider", json_object_new_string(c->provider == PROVIDER_GEMINI ? "gemini" : "elevenlabs"));
+    json_object_object_add(entry, "text", json_object_new_string(text));
+    json_object_object_add(entry, "ready", json_object_new_double(ready_ms/1000));
+    json_object_object_add(entry, "wait", json_object_new_double(wait_ms/1000));
+    json_object_object_add(entry, "audio", json_object_new_double((double)audio_bytes/32000));
+    char *line = NULL;
+    int n = asprintf(&line, "%s\n", json_object_to_json_string_ext(entry, JSON_C_TO_STRING_PLAIN));
+    json_object_put(entry);
+    if (n < 0) return -1;
+    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+    bool ok = fd >= 0 && write(fd, line, (size_t)n) == n;
+    if (fd >= 0) close(fd);
+    free(line);
+    return ok ? 0 : -1;
+}
 int config_read(Config *c) {
     memset(c, 0, sizeof(*c));
     char path[4096];
@@ -97,7 +134,7 @@ int config_read(Config *c) {
             return -1;
         }
     } else if (errno != ENOENT) return -1;
-    c->json = json_tokener_parse("{\"language\":\"th\",\"secondaryLanguages\":[\"en\"],\"audioDevice\":\"default\",\"keyterms\":[],\"debug\":false,\"pasteCommand\":\"wtype\",\"stopPunctuation\":false,\"removeFillers\":true,\"provider\":\"elevenlabs\"}");
+    c->json = json_tokener_parse("{\"language\":\"th\",\"secondaryLanguages\":[\"en\"],\"audioDevice\":\"default\",\"keyterms\":[],\"debug\":false,\"pasteCommand\":\"wtype\",\"stopPunctuation\":false,\"removeFillers\":true,\"provider\":\"elevenlabs\",\"compareProviders\":false}");
     if (!c->json) { if (user) json_object_put(user); return -1; }
     if (user) {
         json_object_object_foreach(user, name, value) {
@@ -132,10 +169,12 @@ int config_read(Config *c) {
     c->device = json_object_get_string(v);
     if (!json_object_is_type(json_object_object_get(c->json, "debug"), json_type_boolean) ||
         !json_object_is_type(json_object_object_get(c->json, "stopPunctuation"), json_type_boolean) ||
+        !json_object_is_type(json_object_object_get(c->json, "compareProviders"), json_type_boolean) ||
         !json_object_is_type(json_object_object_get(c->json, "removeFillers"), json_type_boolean)) goto invalid;
     v = json_object_object_get(c->json, "pasteCommand");
     if (!string_ok(v) || strcmp(json_object_get_string(v), "wtype")) goto invalid;
     c->punctuation = json_object_get_boolean(json_object_object_get(c->json, "stopPunctuation"));
+    c->compare = json_object_get_boolean(json_object_object_get(c->json, "compareProviders"));
     c->fillers = json_object_get_boolean(json_object_object_get(c->json, "removeFillers"));
     return 0;
 invalid:

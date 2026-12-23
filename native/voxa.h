@@ -50,9 +50,13 @@ typedef struct {
     const char *device;
     bool punctuation;
     bool fillers;
+    bool compare;
     char key[4096];
 } Config;
 int config_load(Config *c, unsigned key_index);
+// While comparing providers, consecutive recordings alternate between them.
+int config_load_recording(Config *c, unsigned recording);
+int comparison_append(const Config *c, const char *text, double ready_ms, double wait_ms, size_t audio_bytes);
 int config_read(Config *c);
 int config_key(Config *c, unsigned index);
 void config_free(Config *c);

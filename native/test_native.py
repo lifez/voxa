@@ -308,6 +308,24 @@ class NativeTests(unittest.TestCase):
         self.assertEqual((f.dir / "text").read_text(), "สวัสดี hello")
         self.assertEqual([i for i, chunk in enumerate(f.chunks) if chunk["commit"]], [149, len(f.chunks) - 1])
 
+    def test_compare_alternates_providers_and_saves_results(self):
+        f = Fixture(self, config={"compareProviders": True}, gemini_segments=["สวัสดี \"hi\""],
+                    extra_env={"GEMINI_API_KEY": "gem-1,gem-2"})
+        for _ in range(4):
+            f.dictation()
+        self.assertEqual(f.keys, ["test-key-1", "gem-1", "test-key-2", "gem-2"])
+        path = f.config / "comparisons.jsonl"
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        entries = [json.loads(line) for line in path.read_text().splitlines()]
+        self.assertEqual([(e["provider"], e["text"]) for e in entries],
+                         [("elevenlabs", "สวัสดี hello"), ("gemini", "สวัสดี \"hi\"")] * 2)
+        self.assertEqual(len({e["id"] for e in entries}), 4)
+        for entry in entries:
+            self.assertTrue(entry["ready"] > 0 and entry["wait"] > 0 and entry["audio"] > 0)
+        g = Fixture(self)
+        g.dictation()
+        self.assertFalse((g.config / "comparisons.jsonl").exists())
+
     def test_recording_limit_transcribes(self):
         f = Fixture(self, extra_env={"VOXA_TEST_LIMIT_MS": "300"})
         f.command("start")

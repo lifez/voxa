@@ -95,9 +95,15 @@ These are **vocabulary hints, not guaranteed replacements**. Saved terms are sen
 
 **API keys:** enter 1–5 comma-separated keys in settings. Voxa rotates sequentially, one key per recording. This does not increase quota for keys sharing an account. Keys are read from `voxa/env` each recording, which keeps one line per provider (`ELEVENLABS_API_KEY=`, `GEMINI_API_KEY=`), so switching providers keeps the other provider's keys. A nonempty `ELEVENLABS_API_KEY` or `GEMINI_API_KEY` environment variable overrides that file. Gemini keys come from Google AI Studio and are sent in the `x-goog-api-key` header, never in the URL. Never put credentials in `config.json`, shell history or the repository.
 
+## Compare providers (macOS and iPhone)
+
+Turn on **Compare Providers** in the Mac menu bar, or **เปรียบเทียบสองเจ้า** in the iPhone app. Recordings then alternate between ElevenLabs and Gemini; both need an API key. The results screen shows the median connection time, the median wait from the end of the recording to the transcript, and accuracy. Accuracy needs a review: mark a transcript correct or fix it, and Voxa counts the characters that changed. The provider stays hidden until then. Unreviewed transcripts count toward the times only; failed recordings are not counted.
+
+Transcripts and corrections stay on the device: `comparisons.jsonl` and `comparison-reviews.json` in `~/.config/voxa` on the Mac, the app group container on the iPhone. The two devices do not sync. Clear them from the results screen.
+
 ## Privacy and limits
 
-- Microphone capture only while recording; no saved audio or transcript files.
+- Microphone capture only while recording; no saved audio. Transcripts are saved only while comparing providers.
 - Logs contain state/errors/timings, not keys or transcript text. `test-scribe` explicitly prints its transcript.
 - Data retention depends on your ElevenLabs account policy or Gemini API terms (on Gemini's free tier, Google may use inputs to improve its products).
 - Omarchy uses a native Wayland virtual keyboard without reading/writing the clipboard. Each transcript gets one keymap using only physical writing-key codes, avoiding modifier/function-key collisions. Up to 384 distinct characters per transcript; larger alphabets are rejected before typing.

@@ -2,6 +2,7 @@ import AppKit
 import AVFoundation
 import ApplicationServices
 import ServiceManagement
+import SwiftUI
 import Darwin
 
 private let shortcutModifiers: CGEventFlags = [.maskCommand, .maskShift, .maskControl, .maskAlternate]
@@ -37,30 +38,33 @@ private func writeAtomically(_ data: Data, to url: URL) throws {
     }
 }
 
-private enum Provider: String, CaseIterable {
-    case elevenlabs, gemini
+private func readConfig() throws -> [String: Any] {
+    do {
+        guard let object = try JSONSerialization.jsonObject(with: Data(contentsOf: configURL("config.json"))) as? [String: Any] else {
+            throw NSError(domain: "Voxa.Config", code: 1, userInfo: [NSLocalizedDescriptionKey: "config.json must contain a JSON object."])
+        }
+        return object
+    } catch CocoaError.fileReadNoSuchFile { return [:] }
+}
 
-    var label: String { self == .gemini ? "Gemini" : "ElevenLabs" }
-    var keyName: String { self == .gemini ? "GEMINI_API_KEY" : "ELEVENLABS_API_KEY" }
+private func updateConfig(_ key: String, _ value: Any) throws {
+    var object = try readConfig()
+    object[key] = value
+    try writeAtomically(JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys]), to: configURL("config.json"))
+}
 
-    static func current() -> Provider {
-        guard let data = try? Data(contentsOf: configURL("config.json")),
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let name = object["provider"] as? String else { return .elevenlabs }
-        return Provider(rawValue: name) ?? .elevenlabs
+private func comparing() -> Bool { (try? readConfig())?["compareProviders"] as? Bool ?? false }
+
+private extension Provider {
+    var keyName: String {
+        switch self {
+        case .elevenlabs: "ELEVENLABS_API_KEY"
+        case .gemini: "GEMINI_API_KEY"
+        }
     }
 
-    func select() throws {
-        let url = configURL("config.json")
-        var object: [String: Any] = [:]
-        do {
-            guard let parsed = try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any] else {
-                throw NSError(domain: "Voxa.Provider", code: 1, userInfo: [NSLocalizedDescriptionKey: "config.json must contain a JSON object."])
-            }
-            object = parsed
-        } catch CocoaError.fileReadNoSuchFile {}
-        object["provider"] = rawValue
-        try writeAtomically(JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys]), to: url)
+    static func current() -> Provider {
+        ((try? readConfig())?["provider"] as? String).flatMap(Provider.init) ?? .elevenlabs
     }
 
     func hasKey() -> Bool {
@@ -135,7 +139,7 @@ private struct VocabularyConfig {
 }
 
 // Microphone capture lives in this app process, not the C daemon: TCC grants the app itself.
-final class Voxa: NSObject, NSApplicationDelegate, NSMenuDelegate {
+final class Voxa: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelegate {
     private var server: Int32 = -1
     private var osdServer: Int32 = -1
     private var osdPanel: NSPanel?
@@ -163,20 +167,29 @@ final class Voxa: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var item: NSStatusItem!
     private let socketURL = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Caches/voxa/mic.sock")
+    private let menu = NSMenu()
+    private let providers = NSMenu()
+    private let providerItem = NSMenuItem(title: "Speech Provider", action: nil, keyEquivalent: "")
+    private let compareItem = NSMenuItem(title: "Compare Providers", action: #selector(toggleCompare), keyEquivalent: "")
+    private let resultsItem = NSMenuItem(title: "Comparison Results…", action: #selector(showComparison), keyEquivalent: "")
+    private var comparison: ComparisonModel?
+    private var comparisonWindow: NSWindow?
     private var osdURL: URL { socketURL.deletingLastPathComponent().appendingPathComponent("osd.sock") }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         item.button?.title = "Voxa"
-        let menu = NSMenu()
-        let providers = NSMenu()
+        menu.delegate = self
+        menu.autoenablesItems = false
+        menu.addItem(compareItem)
+        menu.addItem(resultsItem)
+        menu.addItem(.separator())
         providers.delegate = self
         for provider in Provider.allCases {
-            let choice = NSMenuItem(title: provider.label, action: #selector(selectProvider), keyEquivalent: "")
+            let choice = NSMenuItem(title: provider.name, action: #selector(selectProvider), keyEquivalent: "")
             choice.representedObject = provider.rawValue
             providers.addItem(choice)
         }
-        let providerItem = NSMenuItem(title: "Speech Provider", action: nil, keyEquivalent: "")
         providerItem.submenu = providers
         menu.addItem(providerItem)
         menu.addItem(NSMenuItem(title: "Set API Key…", action: #selector(setAPIKey), keyEquivalent: ""))
@@ -541,16 +554,57 @@ final class Voxa: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // The terminal settings can change the provider too; read it each time the submenu opens.
     func menuNeedsUpdate(_ menu: NSMenu) {
+        guard menu == providers else {
+            let comparing = comparing()
+            compareItem.state = comparing ? .on : .off
+            providerItem.isEnabled = !comparing
+            let files = ComparisonFiles(directory: configURL(""))
+            let reviews = files.reviews()
+            let pending = files.dictations().filter { reviews[$0.id] == nil }.count
+            resultsItem.title = pending > 0 ? "Comparison Results… (\(pending))" : "Comparison Results…"
+            return
+        }
         let current = Provider.current()
         for item in menu.items { item.state = item.representedObject as? String == current.rawValue ? .on : .off }
     }
 
     @objc private func selectProvider(_ sender: NSMenuItem) {
         guard let name = sender.representedObject as? String, let provider = Provider(rawValue: name) else { return }
-        do { try provider.select() }
-        catch { showKeyError("Could not switch to \(provider.label): \(error.localizedDescription)"); return }
+        do { try updateConfig("provider", provider.rawValue) }
+        catch { showKeyError("Could not switch to \(provider.name): \(error.localizedDescription)"); return }
         if !provider.hasKey() { setAPIKey() }
     }
+
+    @objc private func toggleCompare() {
+        let enable = !comparing()
+        if enable {
+            for provider in Provider.allCases where !provider.hasKey() {
+                editAPIKey(provider)
+                guard provider.hasKey() else { return }
+            }
+        }
+        do { try updateConfig("compareProviders", enable) }
+        catch { showKeyError("Could not change comparison: \(error.localizedDescription)") }
+    }
+
+    @objc fileprivate func showComparison() {
+        let model = comparison ?? ComparisonModel(directory: configURL(""))
+        comparison = model
+        if comparisonWindow == nil {
+            let window = NSWindow(contentViewController: NSHostingController(rootView: ComparisonView(model: model).frame(minWidth: 480, minHeight: 420)))
+            window.title = "Comparison Results"
+            window.styleMask = [.titled, .closable, .miniaturizable, .resizable]
+            window.setContentSize(NSSize(width: 640, height: 620))
+            window.isReleasedWhenClosed = false
+            window.delegate = self
+            window.center()
+            comparisonWindow = window
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        comparisonWindow?.makeKeyAndOrderFront(nil)
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) { comparison?.reload() }
 
     @objc fileprivate func editVocabulary() {
         let url = configURL("config.json")
@@ -597,12 +651,13 @@ final class Voxa: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    @objc private func setAPIKey() {
-        let provider = Provider.current()
+    @objc private func setAPIKey() { editAPIKey(.current()) }
+
+    private func editAPIKey(_ provider: Provider) {
         let path = configURL("env")
         let hasKey = provider.hasKey()
         let alert = NSAlert()
-        alert.messageText = "\(provider.label) API Key"
+        alert.messageText = "\(provider.name) API Key"
         alert.informativeText = "Enter 1–5 keys separated by commas. \(hasKey ? "Leave blank to keep saved keys." : "Enter a key to start dictating.")"
         alert.addButton(withTitle: "Save")
         alert.addButton(withTitle: "Cancel")
@@ -728,6 +783,12 @@ do { _ = try VocabularyConfig(url: url); assertionFailure("Expected malformed JS
 try Data("{\"keyterms\":null}".utf8).write(to: url)
 do { _ = try VocabularyConfig(url: url); assertionFailure("Expected invalid keyterms failure") } catch {}
 print("Vocabulary tests passed")
+#elseif COMPARISON_UI_TEST
+let app = NSApplication.shared
+let delegate = Voxa()
+app.setActivationPolicy(.accessory)
+DispatchQueue.main.async { delegate.showComparison() }
+app.run()
 #elseif VOCABULARY_UI_TEST
 let app = NSApplication.shared
 let delegate = Voxa()

@@ -202,7 +202,7 @@ static int serve(const char *path, const char *test_endpoint, bool show_osd) {
             bool stop = valid && (!strcmp(c->data, "stop") || (!strcmp(c->data, "toggle") && !strcmp(state, "recording")));
             if (start && worker < 0) {
                 Config config;
-                if (config_load(&config, key_index)) {
+                if (config_load_recording(&config, key_index)) {
                     fprintf(stderr, "[voxa-c] invalid config or missing/invalid API key\n");
                     osd_show(&osd, "error");
                 }

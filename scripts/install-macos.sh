@@ -31,7 +31,7 @@ install -m 755 native/voxa "$resources/bin/voxa"
 swiftc -O mac/paste.swift -framework AppKit -o "$resources/bin/voxa-paste"
 rm -rf "$resources/dist" "$resources/node_modules"
 rm -f "$resources/node-path" "$resources/bin/voxa-keys"
-swiftc -O mac/Voxa.swift -framework AppKit -framework AVFoundation -framework ApplicationServices -framework ServiceManagement -o "$app/Contents/MacOS/Voxa"
+swiftc -O mac/main.swift shared/*.swift -framework AppKit -framework SwiftUI -framework AVFoundation -framework ApplicationServices -framework ServiceManagement -o "$app/Contents/MacOS/Voxa"
 /usr/libexec/PlistBuddy -c Clear "$app/Contents/Info.plist" 2>/dev/null || true
 /usr/libexec/PlistBuddy -c 'Add :CFBundleIdentifier string com.voxa.app' "$app/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c 'Add :CFBundleName string Voxa' "$app/Contents/Info.plist"

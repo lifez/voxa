@@ -279,6 +279,8 @@ int session_run(int control, Config *config, const char *test_endpoint, bool pri
                     else {
                         if (insert_text(text)) { error = "text insertion failed"; goto cleanup; }
                         fprintf(stderr, "[voxa-c] inserted %zu UTF-8 bytes\n", strlen(text));
+                        if (config->compare && comparison_append(config, text, ready_at, transcript_at-stopped, stream->total))
+                            fprintf(stderr, "[voxa-c] cannot save comparison\n");
                     }
                 } else fprintf(stderr, "[voxa-c] empty transcript; nothing pasted\n");
                 fprintf(stderr, "[voxa-c] timing first_pcm_ms=%.2f session_ready_ms=%.2f drain_ms=%.2f commit_to_transcript_ms=%.2f stop_to_transcript_ms=%.2f typing_ms=%.2f stop_to_done_ms=%.2f audio_bytes=%zu\n",

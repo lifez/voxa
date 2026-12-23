@@ -17,7 +17,7 @@ def apple(script):
 
 with tempfile.TemporaryDirectory(prefix="voxa-vocabulary-ui-") as work:
     binary = Path(work) / "VocabularyUITest"
-    subprocess.run(["swiftc", "-D", "VOCABULARY_UI_TEST", str(ROOT / "mac/Voxa.swift"),
+    subprocess.run(["swiftc", "-D", "VOCABULARY_UI_TEST", str(ROOT / "mac/main.swift"), *map(str, (ROOT / "shared").glob("*.swift")),
                     "-o", str(binary)], check=True)
     config = Path(work) / "voxa/config.json"
     config.parent.mkdir()

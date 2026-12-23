@@ -21,7 +21,7 @@ The installed binary uses these shared libraries: keep them installed. This is a
 The **Custom Vocabulary…** menu item edits the same `keyterms` list as `voxa settings`. It does not need a daemon restart. To run isolated model/file tests and the native dialog checks on macOS:
 
 ```sh
-swiftc -D VOCABULARY_TEST mac/Voxa.swift -o /tmp/voxa-vocabulary-test
+swiftc -D VOCABULARY_TEST mac/main.swift shared/*.swift -o /tmp/voxa-vocabulary-test
 /tmp/voxa-vocabulary-test
 python3 mac/test_vocabulary_ui.py
 ```
