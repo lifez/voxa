@@ -130,7 +130,10 @@ int insert_text(const char *text) {
 #else
     return keyboard_insert(text);
 #endif
-#if defined(__APPLE__) || defined(VOXA_TESTING)
+#ifdef __APPLE__
+    // voxa-paste gives up after 3 s and restores the clipboard. Killing it sooner loses the clipboard.
+    return run_command(args, text, 5000);
+#elif defined(VOXA_TESTING)
     return run_command(args, text, 2000);
 #endif
 }

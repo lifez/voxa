@@ -1,6 +1,8 @@
 import AppKit
 import Foundation
 
+let keystrokeTimeout: TimeInterval = 3
+
 // Run as a short-lived helper: keep all advertised item types, not just plain text.
 func paste() throws {
     let input = FileHandle.standardInput.readDataToEndOfFile()
@@ -24,8 +26,13 @@ func paste() throws {
     guard board.changeCount == initialCount else {
         throw NSError(domain: "VoxaPaste", code: 3, userInfo: [NSLocalizedDescriptionKey: "Clipboard changed during snapshot; paste cancelled"])
     }
+    // nspasteboard.org markers: clipboard history tools skip an item that carries them.
+    let staged = NSPasteboardItem()
+    staged.setString(text, forType: .string)
+    staged.setString("", forType: NSPasteboard.PasteboardType("org.nspasteboard.TransientType"))
+    staged.setString("", forType: NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"))
     board.clearContents()
-    guard board.setString(text, forType: .string) else {
+    guard board.writeObjects([staged]) else {
         // We still own the cleared clipboard; try to recover the snapshot.
         if !saved.isEmpty { board.writeObjects(saved) }
         throw NSError(domain: "VoxaPaste", code: 4, userInfo: [NSLocalizedDescriptionKey: "Cannot stage transcript"])
@@ -45,8 +52,16 @@ func paste() throws {
     let process = Process()
     process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
     process.arguments = ["-e", "tell application \"System Events\" to key code 9 using command down"]
+    let finished = DispatchSemaphore(value: 0)
+    process.terminationHandler = { _ in finished.signal() }
     try process.run()
-    process.waitUntilExit()
+    // Must stay below the daemon's insertion timeout: it kills this helper with SIGKILL,
+    // which would skip the clipboard restore above.
+    if finished.wait(timeout: .now() + keystrokeTimeout) == .timedOut {
+        process.terminate()
+        process.waitUntilExit()
+        throw NSError(domain: "VoxaPaste", code: 6, userInfo: [NSLocalizedDescriptionKey: "Paste keystroke timed out; check Automation permission"])
+    }
     if process.terminationStatus != 0 {
         throw NSError(domain: "VoxaPaste", code: 5, userInfo: [NSLocalizedDescriptionKey: "Paste keystroke failed; check Automation permission"])
     }
