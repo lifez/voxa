@@ -283,6 +283,7 @@ final class Voxa: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDeleg
             while self.server >= 0 {
                 let fd = accept(self.server, nil, nil)
                 if fd < 0 { break }
+                guard self.peerIsBundledVoxa(fd) else { close(fd); continue }
                 DispatchQueue.main.async { self.connected(fd) }
                 // One recording at a time. Wait for the client to disconnect before accepting another.
                 var byte: UInt8 = 0
@@ -291,6 +292,18 @@ final class Voxa: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDeleg
                 close(fd)
             }
         }
+    }
+
+    // Every process of this user can reach mic.sock, and a connection opens the microphone
+    // under Voxa's own permission. Other executables must ask macOS for their own.
+    private func peerIsBundledVoxa(_ fd: Int32) -> Bool {
+        var pid: pid_t = 0
+        var size = socklen_t(MemoryLayout<pid_t>.size)
+        guard getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &size) == 0 else { return false }
+        var path = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
+        guard proc_pidpath(pid, &path, UInt32(path.count)) > 0 else { return false }
+        let peer = URL(fileURLWithPath: String(cString: path)).resolvingSymlinksInPath()
+        return peer == URL(fileURLWithPath: daemonExecutable).resolvingSymlinksInPath()
     }
 
     private func openSocket(_ url: URL) throws -> Int32 {
