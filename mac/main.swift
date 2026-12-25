@@ -283,6 +283,7 @@ final class Voxa: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDeleg
             while self.server >= 0 {
                 let fd = accept(self.server, nil, nil)
                 if fd < 0 { break }
+                guard self.peerIsBundledVoxa(fd) else { close(fd); continue }
                 DispatchQueue.main.async { self.connected(fd) }
                 // One recording at a time. Wait for the client to disconnect before accepting another.
                 var byte: UInt8 = 0
@@ -291,6 +292,18 @@ final class Voxa: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDeleg
                 close(fd)
             }
         }
+    }
+
+    // Every process of this user can reach mic.sock, and a connection opens the microphone
+    // under Voxa's own permission. Other executables must ask macOS for their own.
+    private func peerIsBundledVoxa(_ fd: Int32) -> Bool {
+        var pid: pid_t = 0
+        var size = socklen_t(MemoryLayout<pid_t>.size)
+        guard getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &size) == 0 else { return false }
+        var path = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
+        guard proc_pidpath(pid, &path, UInt32(path.count)) > 0 else { return false }
+        let peer = URL(fileURLWithPath: String(cString: path)).resolvingSymlinksInPath()
+        return peer == URL(fileURLWithPath: daemonExecutable).resolvingSymlinksInPath()
     }
 
     private func openSocket(_ url: URL) throws -> Int32 {
@@ -507,9 +520,10 @@ final class Voxa: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDeleg
         }
         if code == 53 && flags.isEmpty && type == .keyDown && recording && !repeated {
             cancelPressed = true; recording = false; command = "cancel"
-        } else if code == holdShortcut.code {
-            if type == .keyUp && holding { holding = false; command = "stop" }
-            else if type == .keyDown && holdMatched && !holding && !repeated { holding = true; command = "start" }
+        } else if code == holdShortcut.code && type == .keyUp && holding {
+            holding = false; command = "stop"
+        } else if holdMatched && type == .keyDown && !holding && !repeated {
+            holding = true; command = "start"
         } else if toggleMatched && type == .keyDown && !repeated { togglePressed = true; command = "toggle" }
         if let command {
             let executable = daemonExecutable
@@ -548,6 +562,26 @@ final class Voxa: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDeleg
         assert(shortcut(.keyUp, up) == nil)
         assert(!cancelPressed)
         assert(shortcut(.keyUp, up) != nil)
+        commands.sync {}
+    }
+
+    func testToggleSharingHoldKey() {
+        daemonExecutable = "/usr/bin/true"
+        holdShortcut = Shortcut(code: 15, modifiers: CGEventFlags.maskCommand.rawValue | CGEventFlags.maskShift.rawValue, label: "⌘⇧R")
+        toggleShortcut = Shortcut(code: 15, modifiers: CGEventFlags.maskAlternate.rawValue, label: "⌥R")
+        let down = CGEvent(keyboardEventSource: nil, virtualKey: 15, keyDown: true)!
+        let up = CGEvent(keyboardEventSource: nil, virtualKey: 15, keyDown: false)!
+        down.flags = .maskAlternate
+        up.flags = .maskAlternate
+        assert(shortcut(.keyDown, down) == nil)
+        assert(togglePressed && !holding)
+        assert(shortcut(.keyUp, up) == nil)
+        assert(!togglePressed)
+        down.flags = [.maskCommand, .maskShift]
+        assert(shortcut(.keyDown, down) == nil)
+        assert(holding)
+        assert(shortcut(.keyUp, up) == nil)
+        assert(!holding)
         commands.sync {}
     }
 #endif
@@ -741,6 +775,7 @@ assert(!combo.matches(17, [.maskCommand, .maskShift]))
 private let decoded = try JSONDecoder().decode(Shortcut.self, from: JSONEncoder().encode(combo))
 assert(decoded == combo)
 Voxa().testCancelShortcut()
+Voxa().testToggleSharingHoldKey()
 #elseif VOCABULARY_TEST
 private let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
 try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

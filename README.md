@@ -47,7 +47,7 @@ The installer builds `~/Applications/Voxa.app`. Its Swift shell captures audio i
 
 Only the system default microphone is supported. Use **Record Hold Shortcut…** or **Record Toggle Shortcut…** in the Voxa menu bar to press and save a shortcut (F-key or a key with modifiers). Changes apply immediately and persist across restarts; `voxa settings` provides other terminal settings. The app registers itself as a login item. Logs: `~/Library/Logs/voxa.log`.
 
-**The new C/macOS path has not been built or live-tested on this Linux development machine.** See [macOS notes](docs/macos.md) before relying on it.
+**The C/macOS path compiles on Apple silicon, but its system integrations have not been validated end to end.** See [macOS notes](docs/macos.md) before relying on it.
 
 ## iPhone keyboard (experimental)
 
@@ -111,8 +111,8 @@ Transcripts and corrections stay on the device: `comparisons.jsonl` and `compari
 - Logs contain state/errors/timings, not keys or transcript text. `test-scribe` explicitly prints its transcript.
 - Data retention depends on your ElevenLabs account policy or Gemini API terms (on Gemini's free tier, Google may use inputs to improve its products).
 - Omarchy uses a native Wayland virtual keyboard without reading/writing the clipboard. Each transcript gets one keymap using only physical writing-key codes, avoiding modifier/function-key collisions. Up to 384 distinct characters per transcript; larger alphabets are rejected before typing.
-- macOS snapshots readable clipboard types, pastes, then restores after 250 ms unless another copy changed it. Restoration is best-effort; slow apps may miss the paste and clipboard history tools may retain the temporary transcript.
-- Recordings are limited to **nine and a half minutes**. At the limit, recording stops and is transcribed. Only ElevenLabs can return partial text if the connection fails. Linux insertion allows two seconds plus 6 ms per character, capped at 122 seconds; macOS allows two seconds. Focus is not restored automatically.
+- macOS snapshots readable clipboard types, pastes, then restores after 250 ms unless another copy changed it. Restoration is best-effort; slow apps may miss the paste. The temporary transcript carries the nspasteboard.org transient and concealed markers; clipboard history tools that ignore them may still retain it.
+- Recordings are limited to **nine and a half minutes**. At the limit, recording stops and is transcribed. Only ElevenLabs can return partial text if the connection fails. Linux insertion allows two seconds plus 6 ms per character, capped at 122 seconds; macOS allows five seconds. Focus is not restored automatically.
 - Offline integration tests use mocks. They do not prove real ElevenLabs or Gemini transcription quality or compatibility with every target app.
 
 ## Troubleshooting
